@@ -380,7 +380,8 @@ function extractCardUrl(seg) {
 }
 
 /**
- * 入站消息 → { text, mentioned, files, quotes, images, cards, rawSegments }。
+ * 入站消息 → { text, mentioned, files, quotes, images, cards, forwards, records, rawSegments }。
+ * records = 语音段（`{ url, file, duration }`，纯结构；**转文字不在纯函数里做**，要打接口的活归 index.js）。
  * @param {string|Array|{message?: any}} message OneBot 的 message / raw_message / 事件对象
  * @param {number|string} selfId 本机 QQ：@本机 只算"叫了本机器人"，不写进正文
  *
@@ -456,6 +457,7 @@ export function extractText(message, selfId) {
   const images = []
   const cards = []
   const forwards = []   // 合并转发的 id（可能多条）
+  const records = []    // 语音条（转文字由 index.js 按需打协议端接口，纯函数不碰网络）
   let mentioned = false
   for (const seg of segments) {
     const type = seg?.type || ''
@@ -480,7 +482,12 @@ export function extractText(message, selfId) {
         const name = summary.replace(/^\[|\]$/g, '').trim()
         parts.push(name && name !== '动画表情' ? `[表情:${name}]` : '[表情]')
       } else parts.push('[图片]')
-    } else if (type === 'record') parts.push('[语音]')
+    } else if (type === 'record') {
+      const url = String(d.url ?? '')
+      const file = String(d.file ?? '')
+      if (url || file) records.push({ url, file, duration: Number(d.duration ?? 0) || 0 })
+      parts.push('[语音]')
+    }
     else if (type === 'video') parts.push('[视频]')
     else if (type === 'file') {
       // fileId 是回协议端溯源本地文件的唯一把手（url 会过期）；name/url/size 按契约给插件用
@@ -506,7 +513,7 @@ export function extractText(message, selfId) {
       parts.push('[合并转发]')
     } else parts.push('') // face / 未知段：忽略
   }
-  return { text: parts.join('').trim(), mentioned, files, quotes, images, cards, forwards, rawSegments: segments }
+  return { text: parts.join('').trim(), mentioned, files, quotes, images, cards, forwards, records, rawSegments: segments }
 }
 
 // ============================================================
@@ -537,7 +544,7 @@ export function normalizeEvent(rawEvent, selfId, adminQq = null) {
   if (uid != null && selfId != null && String(uid) === String(selfId)) return null // 自己发的
   const isGroup = isNotice ? rawEvent.group_id != null : rawEvent.message_type === 'group'
   const x = isNotice
-    ? { text: '', mentioned: false, files: [], quotes: [], images: [], cards: [], forwards: [], rawSegments: [] }
+    ? { text: '', mentioned: false, files: [], quotes: [], images: [], cards: [], forwards: [], records: [], rawSegments: [] }
     : extractText(rawEvent.message ?? rawEvent.raw_message ?? '', selfId)
   const ev = createEvent({
     chatKey: isGroup ? `group:${rawEvent.group_id}` : `private:${uid}`,
@@ -557,6 +564,7 @@ export function normalizeEvent(rawEvent, selfId, adminQq = null) {
     replyToId: x.quotes[0] ?? null,
     images: x.images,
     files: x.files,
+    records: x.records,
     cards: x.cards,
   })
   // 合并转发的 id（可能多条）：before-turn 里再取内容（get_forward_msg 要打接口，不在纯函数里做）

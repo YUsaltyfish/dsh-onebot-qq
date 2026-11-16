@@ -64,6 +64,7 @@ export function createEvent(init) {
     replyToId: init.replyToId ?? null,  // 被引用消息 id
     images: init.images ?? [],          // [{ url, isSticker, summary, emojiId, subType }]
     files: init.files ?? [],            // [{ name, url, size }]
+    records: init.records ?? [],        // 语音条 [{ url, file, duration }]；私聊会被内核拿去转文字
     cards: init.cards ?? [],            // 卡片里挖出的真链接 ['https://...']
 
     // ── 管线可变字段（各阶段往里写） ───────────────────────────

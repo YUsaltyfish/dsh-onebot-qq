@@ -157,6 +157,14 @@ export const CORE_CONTROLS = [
       + '只在上下文窗口里出现过图时才产生费用；窗口里没图 = 零开销。默认关。',
   },
 
+  {
+    key: 'outbound.voiceToText', group: '消息设置', type: 'bool', label: '私聊语音转文字',
+    default: true,
+    hint: '开：私聊收到语音条时，用协议端（SnowLuma `get_ptt_text`，就是 QQ 客户端自带的那套识别）转成文字再送模型 —— 零成本、不落盘、不用本地模型。\n'
+      + '最多等 8 秒；转不出来（超时/失败）就保持 `[语音]` 占位，由模型自己问一句，不硬编话术。\n'
+      + '只对私聊生效：群聊语音不转（多数跟它无关，每条都转会把协议端打慢）。关 = 私聊语音也只听得到 `[语音]`。',
+  },
+
   // ── 合批等待（私聊合批 / 群聊唤醒各自成轮）──────────────────
   {
     key: 'pacing.merge.enabled', group: '消息设置', type: 'bool', label: '合批等待（等对方说完再答）', default: true,

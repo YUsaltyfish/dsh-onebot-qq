@@ -65,6 +65,8 @@ export function defaultConfig() {
       groupContextCount: 10,
       // 群聊上文窗口里的真实图片是否随上文送模型（表情包不算）；默认关，按需开。
       groupContextImages: false,
+      // 私聊语音条是否用协议端（QQ 自带识别）转成文字再送模型；只对私聊生效。
+      voiceToText: true,
     },
     archive: { enabled: true, dir: 'logs/qq_chat' },
     toolPrefix: 'mcp__qq__',

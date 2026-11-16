@@ -89,6 +89,8 @@ export function createFakeOneBot(opts = {}) {
   let messageSeq = 10000
   // get_status 的可变返回值：测试用 setStatus({online, good}) 造"在线但接收链路停滞"等状态
   const status = { online: true, good: true }
+  // get_ptt_text 的可变返回值：测试用 setPttReply({ ok:false }) 造"转写超时/失败"
+  let pttReply = { ok: true, text: '' }
 
   const ok = (data = {}) => ({ status: 'ok', retcode: 0, data })
 
@@ -132,6 +134,10 @@ export function createFakeOneBot(opts = {}) {
         })
       case 'get_file':
         return ok({ file: `/tmp/qqbot-fake-${Date.now()}.png`, file_name: 'fake.png', file_size: 3 })
+      case 'get_ptt_text':
+        return pttReply.ok
+          ? ok({ text: pttReply.text })
+          : { status: 'failed', retcode: 100, data: null, wording: pttReply.wording || '语音转文字超时（未收到结果推送）' }
       case 'delete_msg':
       case 'send_poke':
       case 'set_msg_emoji_like':
@@ -221,6 +227,10 @@ export function createFakeOneBot(opts = {}) {
     /** 改 get_status 返回值（默认 {online:true, good:true}）。 */
     setStatus(next = {}) {
       Object.assign(status, next)
+    },
+    /** 改 get_ptt_text 返回值（默认成功但空文本；`{ ok:false }` = 协议端转写失败）。 */
+    setPttReply(next = {}) {
+      pttReply = { ...pttReply, ...next }
     },
     /** 当前连上来的 WS 客户端数（判断"有没有发起连接"用） */
     get clientCount() {

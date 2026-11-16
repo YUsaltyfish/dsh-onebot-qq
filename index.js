@@ -867,6 +867,8 @@ export async function apply(ctx, bundleConfig = {}) {
   // ── 内置管线钩子 2：before-turn 补齐群聊增量上文、引用消息与多模态识图缩放 ──────────
   pipeline.use('before-turn', async (ev) => {
     if (ev.stopped || !ev.wake) return
+    // 0. 私聊语音 → 转文字：请求先发出去，和下面的引用/转发反查并行，末尾再取结果
+    const voiceJob = transcribePrivateVoice(ev)
     // 1. 增量群上文（/history 命令已经填过 historyBlock 时不再覆盖）
     const ctxCount = Number(runtime.outbound?.groupContextCount ?? runtime.groupContextCount ?? 5)
     if (ev.isGroup && !ev.historyBlock && ctxCount > 0 && typeof dsh.fetchGroupContext === 'function') {
@@ -924,8 +926,32 @@ export async function apply(ctx, bundleConfig = {}) {
       if (parts.length) ev.hint.push(`[合并转发内容（原文，按条分隔）]\n${parts.join('\n---\n')}`)
     }
 
+    // 3. 私聊语音：转成了就把 `[语音]` 换成带文字的占位；没转成保持原样（模型自己问一句）
+    const voiceText = await voiceJob
+    if (voiceText) ev.text = markVoiceText(ev.text, voiceText)
+
     // 图片描述（含被引图）已齐；实际读图延后到合批完成后的 runTurn，避免下载未成轮/被排除的尾图。
   }, { order: 50, pluginId: 'kernel:context' })
+
+  /**
+   * 私聊语音转文字（协议端 `get_ptt_text` = QQ 自带识别，零成本、不落盘）。
+   * 只在私聊做：群聊语音多数跟它无关，每条都转会把协议端打慢。
+   * 返回 '' = 不转/转不出来 —— 正文保留 `[语音]` 让模型自然问一句，不替它编话术。
+   * 控制台「私聊语音转文字」关掉时直接跳过（接口抽风/变慢时的退路）。
+   */
+  async function transcribePrivateVoice(ev) {
+    if (ev.isGroup || !ev.records?.length) return ''
+    if (runtime.outbound?.voiceToText === false) return ''
+    if (typeof onebot.pttText !== 'function') return ''
+    return (await onebot.pttText(ev.messageId)) || ''
+  }
+
+  /** 把正文里的第一个 `[语音]` 换成带转写文字的占位；没有占位就补在末尾。 */
+  function markVoiceText(text, voiceText) {
+    const marked = `[语音·文字]${voiceText}`
+    const raw = String(text || '')
+    return raw.includes('[语音]') ? raw.replace('[语音]', marked) : `${raw}${marked}`
+  }
 
   /**
    * 一张入站图（`{url,file}`）→ 原始字节。协议端溯源失败就试原始 URL；取不到返回 null。

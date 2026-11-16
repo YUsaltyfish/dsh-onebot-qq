@@ -439,6 +439,23 @@ export class OneBotAdapter {
   }
 
   /**
+   * 语音转文字（SnowLuma 扩展动作 `get_ptt_text`：驱动 QQ 自带识别，协议端私聊 C2C / 群 Group 都支持）。
+   * ⚠️ 内核**只在私聊调用**它（群聊语音不转，见 index.js `transcribePrivateVoice`）；这里不做范围判断。
+   * 返回识别文本；失败/超时返回 null —— 调用方按「听不到就保持 [语音] 降级」写，别当必成功。
+   * 刚落地的语音第一次请求要等异步推送，实测最长能到 20s 才超时；等待预算由调用方收。
+   */
+  async pttText(messageId, timeoutMs = 8000) {
+    try {
+      const { data } = await this._post('get_ptt_text', { message_id: Number(messageId) }, timeoutMs)
+      const text = data?.status === 'ok' ? String(data?.data?.text ?? '').trim() : ''
+      return text || null
+    } catch (e) {
+      this.log.debug(`语音转文字失败 (${messageId}): ${e.message}`)
+      return null
+    }
+  }
+
+  /**
    * 取一条合并转发的内容（OneBot get_forward_msg）。
    * 返回的 `messages` 每项形如 `{ sender, time, message }`（`message` 是段数组）。
    * 拿不到返回 null —— 调用方据此降级成「(转发内容取不到)」，不阻塞这一轮。
