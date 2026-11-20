@@ -85,6 +85,62 @@ test('没人接话：不检查（requireNewMessage）', () => {
   assert.equal(fired.length, 0)
 })
 
+test('允许无新消息时用一般语境评分，即使开启引用也不引用旧消息', async () => {
+  const bonus = 1.5
+  const { p, fired, advance, ev } = setup({ bonus, cont: { requireNewMessage: false, quoteLastHuman: true } })
+  const e = ev({ messageId: 42, text: '你们说的那个是什么？', mentionedSelf: true, wake: { kind: 'at' } })
+  p.noteInbound(e)
+  p.noteWake(e)
+  p.noteReplySent(e.chatKey, { wakeKind: 'at' })
+  advance(121000)
+  const { logit } = p.interestFor({ chatKey: e.chatKey })
+  p.tickNow()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(fired.length, 1)
+  assert.equal(fired[0].reason, 'continuation')
+  assert.equal(fired[0].humanMsgs, 0)
+  assert.equal(fired[0].quoteTo, null)
+  const expectedScore = 1 / (1 + Math.exp(-(logit + bonus)))
+  assert.ok(Math.abs(fired[0].score - expectedScore) < 1e-12)
+})
+
+for (const toggle of ['reply', 'continuation']) {
+  test(`关闭再开启 ${toggle} 会清除旧续聊，新的真人回复可以重新排队`, async () => {
+    const { p, fired, advance, ev } = setup()
+    const e = ev({ wake: { kind: 'at' } })
+    p.noteInbound(e)
+    p.noteWake(e)
+    p.noteReplySent(e.chatKey, { wakeKind: 'at' })
+    assert.equal(p.stats().continuation.pending, 1)
+
+    const cfg = p.config
+    const reply = toggle === 'reply'
+      ? { ...cfg.reply, enabled: false }
+      : { ...cfg.reply, continuation: { ...cfg.reply.continuation, enabled: false } }
+    p.apply({ ...cfg, reply })
+    assert.equal(p.stats().continuation.pending, 0)
+    p.apply(cfg)
+    p.stop()
+
+    advance(121000)
+    p.noteInbound(ev({ text: '后来又说了一句' }))
+    p.tickNow()
+    await new Promise((r) => setImmediate(r))
+    assert.equal(fired.length, 0)
+
+    const newWake = ev({ messageId: 2, wake: { kind: 'at' } })
+    p.noteInbound(newWake)
+    p.noteWake(newWake)
+    p.noteReplySent(newWake.chatKey, { wakeKind: 'at' })
+    advance(121000)
+    p.noteInbound(ev({ messageId: 3, text: '这是新的对话后续' }))
+    p.tickNow()
+    await new Promise((r) => setImmediate(r))
+    assert.equal(fired.length, 1)
+    assert.equal(fired[0].reason, 'continuation')
+  })
+}
+
 test('一次唤醒只检查一次（maxPerChain=1），之后不会自己转', async () => {
   const { p, fired, advance, ev } = setup()
   const e = ev({ wake: { kind: 'at' } })

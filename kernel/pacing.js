@@ -582,7 +582,7 @@ export function createPacing({ log = console, state, clock = null, random = Math
   /** 到点检查：有人类新消息 + 续聊分够 → 起一轮；否则记日志、链结束 */
   function tickContinuation(now) {
     const cf = cfg.reply.continuation
-    if (!cfg.reply.continuation.enabled) return
+    if (!proactiveEnabled() || !cf.enabled) return
     if (isQuietTime()) {
       // A continuation is tied to a live human exchange, never a next-morning backlog.
       cont.clear()
@@ -605,13 +605,13 @@ export function createPacing({ log = console, state, clock = null, random = Math
         continue
       }
       const last = humans[humans.length - 1]
-      if (!last || last.placeholderOnly || last.short) {
+      if (last && (last.placeholderOnly || last.short)) {
         log.info(`[连续对话] ${key} 最后一条是媒体/太短 → 跳过`)
         cont.delete(key)
         continue
       }
       // 复用主动接话的权重：结构不变的 logit + 情境加分
-      const { logit } = interestFor({ chatKey: key, isGroup: true, groupId: c.gid, text: last.text, mentionedSelf: last.mentionBot })
+      const { logit } = interestFor({ chatKey: key, text: last?.text, mentionedSelf: last?.mentionBot })
       const p = 1 / (1 + Math.exp(-(logit + num(cf.bonus, 1.5))))
       const threshold = thresholdForSensitivity(cfg.reply.sensitivity)
       if (p < threshold) {
@@ -623,7 +623,7 @@ export function createPacing({ log = console, state, clock = null, random = Math
       c.lastFireAt = now
       fires.push(now)
       // 「引用最后一条人类消息」：只有开关打开、且这条消息有 id 时才带
-      const quoteTo = cf.quoteLastHuman ? (last.id ?? null) : null
+      const quoteTo = cf.quoteLastHuman ? (last?.id ?? null) : null
       log.info(`[连续对话] ${key} 起念（续聊分 ${(p * 100).toFixed(0)}%，新消息 ${humans.length} 条，第 ${c.chain}/${num(cf.maxPerChain, 1)} 次${quoteTo ? '，引用 ' + quoteTo : ''}）`)
       if (typeof onProactiveTurn === 'function') {
         Promise.resolve()
@@ -824,6 +824,9 @@ export function createPacing({ log = console, state, clock = null, random = Math
       || JSON.stringify(previous.reply.quietHours) !== JSON.stringify(cfg.reply.quietHours))
     // 群集合变了：清掉不再允许的群的调度状态（防止旧群继续按旧间隔起念）
     const allow = allowedGroups()
+    for (const [key, chain] of cont) {
+      if (!proactiveEnabled() || !cfg.reply.continuation.enabled || !allow.has(String(chain.gid))) cont.delete(key)
+    }
     for (const key of [...opp.keys()]) {
       if (!allowed(key)) opp.delete(key)
     }
@@ -836,8 +839,9 @@ export function createPacing({ log = console, state, clock = null, random = Math
     }
     deferQuietOpportunities(nowMs())
     // 开关热更新：开了就装调度，关了就连定时器一起停（不空跑）
-    if (proactiveEnabled() && !timer && onProactiveTurn) start()
-    else if (!proactiveEnabled() && timer) { clearInterval(timer); timer = null }
+    const needsTimer = proactiveEnabled() && (silenceOn() || cfg.reply.continuation.enabled)
+    if (needsTimer && !timer && onProactiveTurn) start()
+    else if (!needsTimer && timer) { clearInterval(timer); timer = null }
     const r = cfg.reply
     // 同一份配置只打一行（启动时 apply + 控制台热改可能重复触发）
     const stamp = JSON.stringify([r, cfg.merge])

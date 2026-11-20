@@ -598,15 +598,20 @@ export function buildPromptText(ev, opts = {}) {
     ? `[本条消息ID ${ev.messageId ?? '-'}]`
     : `[QQ会话 ${ev.chatKey}｜本条消息ID ${ev.messageId ?? '-'}]`
   const head = `[QQ线:回话须调工具] ${chatTag} `
+  const { humanMsgs = 0, silenceMs = 0, unanswered = 0 } = ev._scratch?.proactiveContext ?? {}
+  const maxChars = Number(opts.proactiveMaxChars)
+  const lengthHint = maxChars > 0 ? `单条尽量不超过 ${maxChars} 字。` : ''
+  const canSkip = `${lengthHint}没合适的话就别调发送工具。`
   // 唤醒标记：关键词/接续/主动接话各自一句短标记（完整口吻规则在 QQ 线的 CLAUDE.local.md，别在这儿堆）
   const wakeMark = ev.wake?.kind === 'keyword' ? `[关键词:${ev.wake.keyword}] `
     : ev.wake?.kind === 'monitor' ? '[消息监测命中:以下是群友的真实消息,按对应规则提示处理] '
       : ev.wake?.kind === 'followup' ? '[接上条] '
       : ev.wake?.kind === 'proactive' ? (ev.isGroup
-        ? '[主动接话候选:没人叫你,群里正聊着;想接就自然接一句,不想接这轮就别调发送工具] '
-        : '[私聊主动候选:这是系统发起的联系机会,不是对方发言;不知道对方是否在线,不想说就别调发送工具] ')
-        // 连续对话：刚被真人叫过、也回过话；现在只是"要不要补一句"，明确允许这轮什么都不发
-        : ev.wake?.kind === 'continuation' ? '[续聊检查:你刚回过话,这是同一段对话的后续;想补一句就发,不想补就什么都别做] '
+        ? `[主动接话候选:${ev.wake.reason === 'silence' ? '群里安静一会儿了，可以起个话头或接上一个话题。' : '没人叫你，群里正聊着，可以自然接一句。'}${canSkip}] `
+        : `[私聊主动候选:这是系统发起的联系机会，不是对方发言。不确定对方是否在线，也别催回复。`
+          + `静默时长 silenceMs=${Math.max(0, Number(silenceMs) || 0)}，未获回应次数 unanswered=${Math.max(0, Number(unanswered) || 0)}。`
+          + `未回不等于冷落，按人设和已有关系自然接续或另起话题。${canSkip}] `)
+        : ev.wake?.kind === 'continuation' ? `[续聊检查:你刚回过话，之后群里有 ${Number(humanMsgs) || 0} 条新消息。想补一句就自然接续。${canSkip}] `
           : ev.wake?.kind === 'welcome' ? '[入群欢迎轮:这是系统的入群通知,不是群友发言;按下面提示发欢迎语] ' : ''
   // 群里必须带说话人+QQ：同名/近名的人靠号码才能分开（否则会把 A 说的话安到 B 头上）
   // 主动接话轮/入群欢迎轮的"触发"不是某个人发的消息 → 不挂说话人前缀，避免凭空出现一个空名字

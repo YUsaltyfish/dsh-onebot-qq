@@ -11,13 +11,18 @@ import { createEvent } from '../contracts.js'
 
 const settle = () => new Promise((resolve) => setImmediate(resolve))
 
-async function fixture(t, { qq = ADMIN_QQ, gate = {}, saved = true } = {}) {
+async function fixture(t, { qq = ADMIN_QQ, gate = {}, saved = true, groups = [], maxChars = 140 } = {}) {
   const fake = createFakeOneBot()
   await fake.start()
   const dataDir = tmpDir('private-proactive')
   const stateFile = path.join(dataDir, 'state', 'proactive.json')
   const key = `private:${qq}`
-  if (saved) writeJsonFileSync(stateFile, { [key]: { baselineAt: 1, lastInboundAt: 0, lastOutboundAt: 0, unanswered: 2, nextAt: 1 } })
+  if (saved) {
+    const keys = groups.length ? groups.map((gid) => `group:${gid}`) : [key]
+    writeJsonFileSync(stateFile, Object.fromEntries(keys.map((target) => [target, {
+      baselineAt: 1, lastInboundAt: 0, lastOutboundAt: 0, unanswered: 2, nextAt: 1,
+    }])))
+  }
   fs.mkdirSync(path.join(dataDir, 'qq-memory', 'private'), { recursive: true })
   fs.writeFileSync(path.join(dataDir, 'qq-memory', 'private', `${qq}.md`), '- 私聊偏好：自然分享，不催回复')
   fs.mkdirSync(path.join(dataDir, 'qq-stickers'), { recursive: true })
@@ -26,7 +31,7 @@ async function fixture(t, { qq = ADMIN_QQ, gate = {}, saved = true } = {}) {
   writeInstanceConfig(dataDir, {
     onebot: fake.url,
     pacing: { merge: { enabled: false }, reply: {
-      enabled: true, privateChats: [qq], quietHours: { enabled: false },
+      enabled: true, groups, privateChats: groups.length ? [] : [qq], maxChars, quietHours: { enabled: false },
       interval: { minMs: 1000, maxMs: 1000, unansweredMinMs: 1000, unansweredMaxMs: 1000, maxBackoffMs: 1000 },
     } },
     pluginConfig: { 'gate-wake': gate, 'group-memory': { accumulateEnabled: false }, stickers: { offerCooldownMs: 0, offerPercent: 100 }, 'persona-voice': { splitReplyEnabled: false } },
@@ -274,6 +279,37 @@ test('跨入免打扰：主动/续聊正文与媒体停止，普通轮正文媒�
   await send.execute({ target: h.key, text: '真人正常回复' }, exec)
   await turnStore.run(turn, () => h.kernel.sendMedia(h.key, '[CQ:image,file=fake.png]'))
   assert.equal(h.fake.sent.length, 3)
+})
+
+test('群冷场候选遵守静态和运行时屏蔽，只有未屏蔽群拉取上文和提交模型', async (t) => {
+  const [allowed, staticIgnored, runtimeIgnored] = [20001, 20002, 20003]
+  const h = await fixture(t, { groups: [allowed, staticIgnored, runtimeIgnored], gate: { ignoreGroups: [staticIgnored] } })
+  h.kernel.state.runtimeIgnore.add(runtimeIgnored)
+  const historyTargets = []
+  h.kernel.dsh.fetchGroupContext = async (ev) => { historyTargets.push(ev.chatKey); return '' }
+  h.kernel.pacing.tickNow()
+  await waitFor(() => h.ctx._prompts.length)
+  await settle()
+  assert.deepEqual(historyTargets, [`group:${allowed}`])
+  assert.equal(h.ctx._sessions.size, 1)
+  assert.equal(h.ctx._prompts.length, 1)
+  assert.match(h.ctx._prompts[0].content[0].text, /QQ会话 group:20001/)
+})
+
+test('群冷场候选带本群记忆、表情和字数上限，不称群里正聊着', async (t) => {
+  const h = await fixture(t, { groups: [20001], maxChars: 37 })
+  fs.writeFileSync(path.join(h.dataDir, 'qq-memory', '20001.md'), '- 群聊约定：周末分享好玩的事')
+  h.kernel.pacing.tickNow()
+  await waitFor(() => h.ctx._prompts.length)
+  const text = h.ctx._prompts[0].content[0].text
+  assert.match(text, /主动接话候选/)
+  assert.match(text, /群里安静|冷场/)
+  assert.doesNotMatch(text, /群里正聊着/)
+  assert.match(text, /37\s*(?:个)?字/)
+  assert.match(text, /\[本群记忆:/)
+  assert.match(text, /\[表情:/)
+  const { turn } = started(h)
+  assert.ok(turn.stickerOffer)
 })
 
 test('群主动/续聊候选跨入免打扰：异步历史完成后不再提交', async (t) => {

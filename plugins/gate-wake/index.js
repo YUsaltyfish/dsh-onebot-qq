@@ -422,11 +422,12 @@ export default {
       // （否则配了群内白名单的群，新人永远不在名单里 → 入群欢迎永远不触发）。
       // ①② 是群级屏蔽 / 用户黑名单语义，通知同样适用（屏蔽群不欢迎、拉黑的人入群也不欢迎）。
       const isNotice = Boolean(ev._scratch?.notice)
+      const isGroupCandidate = ev.isGroup && ['proactive', 'continuation'].includes(ev.wake?.kind)
 
       if (ev.isGroup) {
         const gid = String(ev.groupId)
-        // ① 群内黑名单**最高优先**：命中不回、不入站（连留档都不写），主人也不例外
-        if ((groupMapOf(effective(bot, 'groupUserBlocklist'))[gid] || []).includes(qq)) {
+        // ① 群内黑名单**最高优先**；系统主动候选没有发言者，只查整群屏蔽。
+        if (!isGroupCandidate && (groupMapOf(effective(bot, 'groupUserBlocklist'))[gid] || []).includes(qq)) {
           return stopGate(ev, `忽略群 ${gid} 黑名单用户 ${qq}（不回、不入站）`, 'blocklist')
         }
         // ② 群屏蔽：静态配置 + 运行时（compat 网关 /ignore/*、控制台群卡片；API 或裸 Set 两种持有形态都认）
@@ -435,6 +436,7 @@ export default {
         if (ignored || runtimeIgnored) {
           return stopGate(ev, `忽略群 ${gid}（ignoreGroups/runtimeIgnore）`, 'ignore-group')
         }
+        if (isGroupCandidate) return
         if (!isNotice) {
           // ③ 群内白名单：该群配了非空白名单时，非主人不在名单 → 拦
           const allow = groupMapOf(effective(bot, 'groupUserAllowlist'))[gid]

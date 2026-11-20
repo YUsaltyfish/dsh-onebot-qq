@@ -284,7 +284,7 @@ export const CORE_CONTROLS = [
   {
     key: 'pacing.reply.continuation.requireNewMessage', group: '主动接话', section: '连续对话', type: 'bool', label: '必须有人类新消息才检查', default: true,
     hint: '开（推荐）：它回完之后，群里必须有人再说话，才会做续聊检查；没人说话就彻底不触发。\n'
-      + '关：即使没人接话也会隔一会儿自己回看一次——容易变成"自问自答"，不建议关。',
+      + '关：没人接话也会隔一会儿自己回看一次，按当前语境打分（没有新消息时不会引用旧消息）——容易变成"自问自答"，不建议关。',
   },
   {
     key: 'pacing.reply.continuation.quoteLastHuman', group: '主动接话', section: '连续对话', type: 'bool', label: '续聊时引用最后一条人类消息', default: false,

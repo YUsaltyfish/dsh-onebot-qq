@@ -1189,6 +1189,12 @@ export async function apply(ctx, bundleConfig = {}) {
   }
   const privateCandidateCurrent = (ev) => privateProactiveAllowed(ev.chatKey)
     && Number(state.get(ev.chatKey).arrivalSequence || 0) === Number(ev._scratch.proactiveArrivalSequence || 0)
+  const groupCandidateAllowed = (ev) => !disposed && configReady && pacing.proactiveEnabled()
+    && pacing.allowedGroupIds().includes(String(ev.groupId))
+    && (ev.wake.kind === 'continuation' ? pacing.config.reply.continuation.enabled
+      : ev.wake.reason !== 'silence' || pacing.config.reply.silenceEnabled)
+  const checkGroupProactive = async (ev) => groupCandidateAllowed(ev)
+    && await pipeline.checkGate(ev) && groupCandidateAllowed(ev)
   const checkPrivateProactive = async (ev) => {
     if (!privateCandidateCurrent(ev)) return false
     ev.sender.isMaster = String(ev.sender.qq) === String(kernel.adminQq)
@@ -1228,19 +1234,22 @@ export async function apply(ctx, bundleConfig = {}) {
         greeted: greetedSessions.has(sid),
         quoteText: ev._scratch.quoteText || '',
         fileHint: ev._scratch.fileHint || '',
+        proactiveMaxChars: pacing.config.reply.maxChars,
       })
       const submit = async (sid) => {
         if (disposed) return
-        if (ev._scratch?.privateProactive && !await checkPrivateProactive(ev)) return
-        if (quietBlocksTurn(turnCtx)) return
+        if (ev._scratch?.privateProactive && !await checkPrivateProactive(ev)) return false
+        if (ev.isGroup && isAutonomousKind(ev.wake.kind) && !await checkGroupProactive(ev)) return false
+        if (quietBlocksTurn(turnCtx)) return false
         turnCtx.sessionId = sid
         turnCtx.promptText = makePrompt(sid)
         bindTurnHooks(sid)
         pushPendingTurn(sid, turnCtx)
         await dsh.prompt(sid, turnCtx.promptText, ev.imageParts)
+        return true
       }
       try {
-        await submit(sessionId)
+        if (!await submit(sessionId)) return
       } catch (e) {
         // 会话被彻底清理（删了会话目录）→ 映射已失效：删映射、建新会话、重试一次
         if (disposed) return
@@ -1249,7 +1258,7 @@ export async function apply(ctx, bundleConfig = {}) {
         removePendingTurn(sessionId, turnCtx)
         dsh.forgetSession(ev.chatKey)
         sessionId = await dsh.ensureSession(ev.chatKey, ev.sender?.name || '')
-        await submit(sessionId)
+        if (!await submit(sessionId)) return
       }
       if (disposed) return
       greetedSessions.add(sessionId)
@@ -1291,29 +1300,13 @@ export async function apply(ctx, bundleConfig = {}) {
       ev._scratch.privateProactive = true
       // 真人消息改变语境后放弃旧候选；由其正常入站回合回复，不抢在旁边再主动一句。
       ev._scratch.proactiveArrivalSequence = Number(state.get(chatKey).arrivalSequence || 0)
-      if (!await checkPrivateProactive(ev)) return
-      ev.hint.push(`[私聊主动联系:目标 QQ ${target[2]}；这是系统机会，不是对方刚说了话。`
-        + `静默时长 silenceMs=${Math.max(0, Number(silenceMs) || 0)}；未获回应次数 unanswered=${Math.max(0, Number(unanswered) || 0)}。`
-        + '按当前人设、这段关系和私聊记忆，自然分享、关心或表达亲近；不使用固定问候模板，不催回复、不声称对方在线。'
-        + '没有合适的话可什么都不发；未回不等于冷落，按关系自然接续或另起话题。]')
-      await pipeline.runStage('before-turn', ev)
-      if (disposed || ev.stopped || !privateCandidateCurrent(ev)) return
-      ev.turnCtx = createTurnContext(ev)
-      log.info(`[私聊主动] ${chatKey} 候选入站（静默 ${Math.round((Number(silenceMs) || 0) / 60000)} 分钟，未回 ${Number(unanswered) || 0} 次）→ 交模型判断说不说`)
-      return state.serialize(ev.chatKey, () => runTurn(ev))
     }
-    // 连续对话：给模型一个"刚才聊过、现在要不要补一句"的语境，并明确允许什么都不做
-    ev.hint.push(isContinuation
-      ? `[续聊检查:你刚回过话,之后群里又有 ${Number(humanMsgs) || 0} 条新消息(见上文);想补一句就正常发一条,不想补就什么都别做,这轮不发也没关系]`
-      : reason === 'silence'
-        ? '[主动接话:群里安静一会儿了,可以起个话头或接上一个话题,像群友随口一句;不想说就别发]'
-        : '[主动接话:没人叫你,群里正聊着;想接就自然接一句,不想说这轮就别调发送工具]')
-    const ctxCount = Number(runtime.outbound?.groupContextCount ?? runtime.groupContextCount ?? 5)
-    if (ctxCount > 0 && typeof dsh.fetchGroupContext === 'function') {
-      try {
-        await attachGroupContext(ev, ctxCount)
-      } catch (e) { log.warn(`[主动接话] 拉取群上文失败: ${e.message}`) }
-    }
+    const checkCandidate = isGroup ? checkGroupProactive : checkPrivateProactive
+    if (!await checkCandidate(ev)) return
+    ev._scratch.proactiveContext = { humanMsgs, silenceMs, unanswered }
+    await pipeline.runStage('before-turn', ev)
+    if (ev.stopped || pacing.isQuietTime()) return
+    if (isGroup ? !groupCandidateAllowed(ev) : !privateCandidateCurrent(ev)) return
     ev.turnCtx = createTurnContext(ev)
     // 续聊可选「引用最后一条人类消息」：把目标 message_id 带进本轮，出站钩子①会用它（其它轮一律清掉）
     if (isContinuation && quoteTo) ev.turnCtx._forceReplyTo = Number(quoteTo) || null

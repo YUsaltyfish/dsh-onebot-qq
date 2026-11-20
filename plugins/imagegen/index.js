@@ -708,7 +708,7 @@ export default {
         + 'mcp__qq__send_message 回一句（口吻照 suggestedText），然后结束本轮，**不要再调、不要重试**。'
         + '生成失败时本插件已代答，**不要重试、不要改写提示词再调一次**。',
       parameters: {
-        prompt: { type: 'string', required: true, description: '画面描述（提示词），越具体越好；末尾按提示词纪律带去噪/去涂抹的话。' },
+        prompt: { type: 'string', required: true, description: '画面描述（提示词），越具体越好。' },
         image: {
           description: '图生图的参考图：本地图片绝对路径，或**文件名**（如 `大肥鱼_三视图.jpg`；插件会到参考图目录/数据目录里找）。'
             + '不知道有哪些图可用时**先调 `list_images`** 查（QQ 线没有文件工具，看不到目录）。'
