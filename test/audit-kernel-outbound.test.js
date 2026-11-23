@@ -80,6 +80,24 @@ test('脱敏：root 凭据 / 密码 / API key / Bearer 分别命中', () => {
   assert.ok(bearer.hits.includes('apiKey'))
 })
 
+test('脱敏：公开链接里的长数字不误伤（2026-11-22 修，URL 尾号曾被当 QQ 号吞掉）', () => {
+  const r = sanitizeSensitive('原文在此：https://projecteuclid.org/euclid.bams/1183530797 这篇')
+  assert.ok(r.text.includes('1183530797'), `URL 里的长数字不该被吞：${r.text}`)
+  assert.deepEqual(r.hits, [])
+  // 裸号码该拦的仍要拦（网页路径之外）
+  const bare = sanitizeSensitive('他的QQ是123456789')
+  assert.ok(!bare.text.includes('123456789'))
+})
+
+test('脱敏：裸词「密码」不再连句吃掉（只脱敏赋值形态；2026-11-22 修）', () => {
+  const keep = sanitizeSensitive('这串 key 等同密码，丢了只能删掉重来。')
+  assert.equal(keep.text, '这串 key 等同密码，丢了只能删掉重来。')
+  assert.deepEqual(keep.hits, [])
+  const hit = sanitizeSensitive('密码：abc12345')
+  assert.ok(!hit.text.includes('abc12345'))
+  assert.ok(hit.hits.includes('password'))
+})
+
 test('脱敏：hits 名与契约 SENSITIVE_KINDS 对齐；exempt 只跳过过滤不删字段', () => {
   const r = sanitizeSensitive('QQ是123456789，IP 198.51.100.42', { exempt: false })
   assert.ok(r.hits.every((h) => SENSITIVE_KINDS.includes(h)), `hits=${r.hits}`)

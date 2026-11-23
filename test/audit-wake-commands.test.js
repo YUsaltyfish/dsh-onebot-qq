@@ -105,6 +105,35 @@ test('GATE-2 黑名单拦下后 passive-tap 不执行：不写留档、不触发
   assert.equal(h.ctx._prompts.length, 0)
 })
 
+test('GATE-2b 空文本入站留档带 kind：表情段与通知事件可分辨（2026-11-22 修）', async (t) => {
+  const archiveDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'qqbot-arch-')), 'qq_chat')
+  const h = await boot(t, { config: { archive: { enabled: true, dir: archiveDir } } })
+  await emitRaw(h.kernel, {
+    post_type: 'message',
+    message_type: 'group',
+    group_id: GROUP_ID,
+    user_id: OTHER_QQ,
+    message_id: 9001,
+    sender: { user_id: OTHER_QQ, nickname: '群友', card: '' },
+    message: [{ type: 'face', data: { id: '1' } }],
+  })
+  await emitRaw(h.kernel, {
+    post_type: 'notice',
+    notice_type: 'notify',
+    sub_type: 'poke',
+    group_id: GROUP_ID,
+    user_id: OTHER_QQ,
+    target_id: GROUP_ID,
+  })
+  await sleep(60)
+  const rows = fs.readFileSync(path.join(archiveDir, `group_${GROUP_ID}.jsonl`), 'utf8')
+    .trim().split('\n').map((line) => JSON.parse(line))
+  assert.equal(rows.length, 2, '两条空文本入站都要留档')
+  assert.equal(rows[0].kind, 'segment:face', '表情段标成 segment:face')
+  assert.equal(rows[1].kind, 'notice:notify/poke', '戳一戳标成 notice:notify/poke')
+  assert.equal(rows[0].text, '', '旧字段不动')
+})
+
 test('GATE-3 主人豁免：群/全局白名单外放行；黑名单/屏蔽群照拦', async (t) => {
   const h = await boot(t, { gate: { allowedUsers: [MEMBER_QQ], groupUserAllowlist: `${GROUP_ID}:${MEMBER_QQ}` } })
   await emitRaw(h.kernel, groupAtEvent({ text: '你好', userId: ADMIN_QQ, messageId: 1 }))
@@ -654,6 +683,43 @@ test('send_message 的 sticker 参数：插件没装/没开 → 如实说被忽�
   const r2 = await send.execute({ target: `group:${GROUP_ID}`, text: '再来一句', sticker: '#1' }, { agent: { session: { id: 'sid-x' } } })
   assert.deepEqual(r2.sticker, { ok: true, pick: { id: 1 } }, '装了就走 shared 钩子')
   assert.deepEqual(sent, [{ target: `group:${GROUP_ID}`, query: '#1' }])
+})
+
+test('send_message 同回合幂等：同一条正文重复调用只真发一次（2026-11-23 修）', async (t) => {
+  // 来历：模型曾在一次回复里给出两个相同的 send_message 调用，拆条只吃到其中一个，
+  // 另一份整段落成「拆好的 3 段之外又冒出一条全文」。按未拆分的整段正文判重。
+  const h = await boot(t)
+  const send = h.ctx._registeredTools.get('mcp__qq__send_message')
+  const chat = `group:${GROUP_ID}`
+  h.kernel.dsh.sessions.set(chat, 'sid-dedupe')
+  h.kernel.turnBySession.set('sid-dedupe', { chatKey: chat })
+  const exec = { agent: { session: { id: 'sid-dedupe' } } }
+  const longText = '咱不怕换壳子，怕的是换完之后说话的不是咱，汝也听不出差别来。'
+  const r1 = await send.execute({ target: `group:${GROUP_ID}`, text: longText }, exec)
+  const r2 = await send.execute({ target: `group:${GROUP_ID}`, text: longText }, exec)
+  assert.equal(r1.ok, true)
+  assert.equal(r1.duplicate, undefined, '第一次正常发')
+  assert.equal(r2.duplicate, true, '第二次同文调用被幂等挡住')
+  assert.equal(r2.message_id, r1.message_id, '返回上一条 message_id，模型不会以为没发出去')
+  assert.equal(h.sent.filter((s) => s.kind === 'msg').length, 1, '只真发一条')
+
+  // 不同正文照常发
+  const r3 = await send.execute({ target: `group:${GROUP_ID}`, text: '换一句完全不一样的话。' }, exec)
+  assert.equal(r3.ok, true)
+  assert.equal(h.sent.filter((s) => s.kind === 'msg').length, 2)
+
+  // 短反应不算重复：真人会连说「嗯。」
+  const r4 = await send.execute({ target: `group:${GROUP_ID}`, text: '嗯。' }, exec)
+  const r5 = await send.execute({ target: `group:${GROUP_ID}`, text: '嗯。' }, exec)
+  assert.equal(r4.duplicate, undefined)
+  assert.equal(r5.duplicate, undefined, '短句不拦')
+
+  // 换一轮（新 turnCtx）后，同样的长句可以再发（判重只在回合内）
+  h.kernel.dsh.sessions.set(chat, 'sid-dedupe-2')
+  h.kernel.turnBySession.set('sid-dedupe-2', { chatKey: chat })
+  const r6 = await send.execute({ target: chat, text: longText }, { agent: { session: { id: 'sid-dedupe-2' } } })
+  assert.equal(r6.ok, true, '跨回合不拦')
+  assert.equal(r6.duplicate, undefined)
 })
 
 test('WAKE-NOTICE 无身份 notice（点赞 profile_like / bot_offline）：不建会话、不进模型、不留出站', async (t) => {

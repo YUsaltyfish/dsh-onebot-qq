@@ -632,6 +632,21 @@ export async function apply(ctx, bundleConfig = {}) {
   const resolveToolTurn = (exec, target) => resolveCurrentTurn(target, exec?.agent?.session?.id)
 
   // ── 内核自带的 2 个核心工具：send_message 与 recall ───────────
+  // 同一回合里同一条正文只真发一次（2026-11-23 修）。来历：模型曾在一次回复里给出两个完全相同的
+  // send_message 调用，拆条只吃到其中一个，另一份整段落成"拆好的 3 段之外又冒出一条全文"。
+  // 做法：按**未拆分的整段正文**（不是拆出来的气泡）在本轮记一笔，第二次同文调用直接返回上一次的
+  // message_id、不再真发；太短的句子不拦（真人也会连说「嗯。」）。
+  const DEDUPE_MIN_CHARS = 8
+  const dedupeKeyOf = (text) => String(text ?? '')
+    .replace(/[\u200b-\u200f\u2060\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const rememberSentText = (turnCtx, key, messageId) => {
+    if (!turnCtx || key.length < DEDUPE_MIN_CHARS) return
+    if (!(turnCtx.sentTexts instanceof Map)) turnCtx.sentTexts = new Map()
+    turnCtx.sentTexts.set(key, messageId)
+  }
+
   kernel.toolDefs.set('send_message', {
     pluginId: 'kernel',
     description:
@@ -648,6 +663,14 @@ export async function apply(ctx, bundleConfig = {}) {
     async execute(args = {}, exec = null) {
       // 按本轮 DSH 会话认轮（工具包装会把 exec 传进来）；认不出才回退 target/ALS。
       const turnCtx = resolveToolTurn(exec, args.target)
+      const textKey = dedupeKeyOf(args.text)
+      const sentBefore = textKey.length >= DEDUPE_MIN_CHARS ? turnCtx?.sentTexts?.get(textKey) : undefined
+      if (sentBefore !== undefined) {
+        return {
+          ok: true, duplicate: true, target: args.target, message_id: sentBefore,
+          note: '这条本轮已经发过了，这次没有重复发。真要说第二遍，换一句不同的话。',
+        }
+      }
       const r = await deliver(args.target, args.text, {
         replyTo: args.reply_to,
         turnCtx,
@@ -655,6 +678,8 @@ export async function apply(ctx, bundleConfig = {}) {
         autoQuote: true,
         fromTool: true, // 标记"这是模型写给群里的话"：拆条等加工只认它
       })
+      // 记的是**拆条前的整段正文**：拆条把这一条拆成几个气泡后，仍按整段判重
+      rememberSentText(turnCtx, textKey, r.messageId)
       const out = { ok: true, target: r.target, message_id: r.messageId, mode: r.mode, redacted: r.hits }
       // 表情包：正文发完后顺手带一张（插件通过 bot.shared.stickerSend 注册；没装/没开就如实说）
       const wantSticker = String(args.sticker ?? '').trim()
@@ -825,8 +850,22 @@ export async function apply(ctx, bundleConfig = {}) {
   refreshPluginDefs()
 
   // ── 内置管线钩子 0：入站留档（passive-tap 阶段，跑在 pre-gate 黑名单之后！） ──
+  // 2026-11-22：空文本入站（表情/戳一戳/撤回/系统通知/未识别段）以前落成 text:"" 的黑盒，
+  //   排查"它到底收到什么"时完全分不出来。这里只补一个 kind 字段，不动旧字段。
+  const inboundKind = (ev) => {
+    const n = ev?._scratch?.notice
+    if (n) return `notice:${n.type || 'unknown'}${n.subType ? `/${n.subType}` : ''}`
+    if (Array.isArray(ev?.images) && ev.images.length) return 'image'
+    if (Array.isArray(ev?.records) && ev.records.length) return 'forward'
+    if (Array.isArray(ev?.cards) && ev.cards.length) return 'card'
+    if (Array.isArray(ev?.files) && ev.files.length) return 'file'
+    const seg = Array.isArray(ev?.rawSegments) ? ev.rawSegments.find((s) => s && typeof s.type === 'string') : null
+    return seg ? `segment:${seg.type}` : 'empty'
+  }
   pipeline.use('passive-tap', (ev) => {
-    archive(ev.chatKey, { dir: 'in', ts: ev.time, sender: ev.sender, messageId: ev.messageId, text: ev.text, replyTo: ev.replyToId ?? null })
+    const rec = { dir: 'in', ts: ev.time, sender: ev.sender, messageId: ev.messageId, text: ev.text, replyTo: ev.replyToId ?? null }
+    if (!String(ev.text || '').trim()) rec.kind = inboundKind(ev)
+    archive(ev.chatKey, rec)
   }, { order: 0, pluginId: 'kernel:archive' })
 
   // ── 内置管线钩子 1：斜杠命令分发（intercept 阶段，order 5 最先跑） ──

@@ -105,6 +105,7 @@ export function createTurnContext(ev) {
     arrivedDuringTurn: 0,     // 兼容统计：本轮开始后同群又来了几条
     stickersSent: 0,          // 本轮已发几张表情包（上限 1）
     imagegenUsed: 0,          // 本轮已生图几次
+    sentTexts: null,          // Map<规范化整段正文, messageId>：本轮已发正文，send_message 用它做同回合幂等（防重复投递）
     startedAt: Date.now(),
     promptText: '',           // before-turn 结束后由内核填最终文本
     sessionId: null,          // 走完 dsh-driver 后回填
