@@ -300,10 +300,6 @@ export default {
     log.info(`[网感] 句池: 人设 ${activePersona() || '(未解析, 只用底池)'} → ${personaLinesFile() || '—'}`
       + `｜底池 ${baseLinesFile()}｜唤醒词来源 ${wakeSource().from}`)
 
-    // 正在等第二条的"正话"：deliver 会再跑一遍本钩子，靠它认出"这是我自己拆出去的"，别二次拆。
-    // 用 Set 而不是单文本：同一会话两轮拆条的尾巴可能时间重叠，单键会互相覆盖导致误拆。
-    const pendingTails = new Map() // chatKey -> Set<text>
-
     bot.onOutbound((out) => {
       if (!enabledNow()) return
       const cfg = cfgNow()
@@ -332,15 +328,6 @@ export default {
       const maxParts = Math.max(2, Math.min(4, Math.floor(Number(cfg.splitReplyMaxParts) || 3)))
       const maxChars = Number(cfg.splitReplyMaxChars) > 0 ? Math.round(Number(cfg.splitReplyMaxChars)) : SPLIT_MAX_CHARS_DEFAULT
       const text = String(out.text || '')
-      // 先认自己拆出去的后几条（放在 mode 判断前：内核可能已按 turnCtx 给它们补了引用）
-      {
-        const tails = pendingTails.get(out.target)
-        if (tails && tails.has(text)) {
-          tails.delete(text)
-          if (!tails.size) pendingTails.delete(out.target)
-          return
-        }
-      }
       if (out.mode !== 'plain') return
       // 只拆模型经 send_message 写的话（fromTool）：命令回执 / 答应声 / 系统提示 / 生图说明
       // 这些"非对话正文"不该被拆 —— 拆了命令输出会变成两条，用户看不出哪条是结果（测试踩过）。
@@ -356,29 +343,9 @@ export default {
       let parts = null
       try { parts = splitBubbles(text, { maxParts }) } catch (e) { log.warn(`[拆条] 找断点失败(降级单条): ${e.message}`) }
       if (!parts || parts.length < 2) return
-      // 第一条交给内核照常发：deliver 跑完 decorate 就发 out.text，改它 = "第一条立刻发"
+      // 这里只规划；唯一出站口在首条成功后顺序发送并汇总本次结果。
       out.text = parts[0]
-      // 后面每一条依次隔 delayMs 发**同一个 target**；走 bot.deliver = 唯一出站口
-      // （脱敏 / 留档 / 长文卡片都由内核兜，这里绝不自己发裸消息）
-      const tailSends = parts.slice(1).map((part, i) => new Promise((resolve) => {
-        const nth = i + 2
-        setTimeout(async () => {
-          const set = pendingTails.get(out.target) || new Set()
-          set.add(part)
-          pendingTails.set(out.target, set)
-          try { await bot.deliver(out.target, part, { turnCtx: tc || null }) }
-          catch (e) { log.warn(`[拆条] 第 ${nth} 条发送失败 (${out.target}): ${e.message}`) }
-          finally {
-            set.delete(part)
-            if (!set.size) pendingTails.delete(out.target)
-            resolve()
-          }
-        }, delayMs * nth)
-      }))
-      // 尾巴串成 Promise 挂到本轮 turnCtx：send_message 发表情前会等它，表情就不会卡在第一、二条中间。
-      if (tc) {
-        tc.splitTail = Promise.resolve(tc.splitTail).catch(() => {}).then(() => Promise.all(tailSends))
-      }
+      out.splitPlan = { parts, delayMs }
       log.info(`[拆条] ${out.target} → ${parts.map((x) => `「${x.slice(0, 20)}」`).join(' + ')}`)
     })
   },

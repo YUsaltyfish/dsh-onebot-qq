@@ -9,14 +9,49 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 
 import { extractUrls, stripUrls, extractCardUrl, fmtDuration } from '../plugins/link-parser/index.js'
-import { bootKernel, emitRaw, waitFor, ADMIN_QQ, GROUP_ID, groupAtEvent } from './helpers.mjs'
+import { resolveAllowedImage } from '../plugins/imagegen/index.js'
+import { bootKernel, emitRaw, waitFor, ADMIN_QQ, GROUP_ID, groupAtEvent, privateEvent } from './helpers.mjs'
 
 // 1x1 PNG（最小合法图片字节）
 const PNG_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 const PNG = Buffer.from(PNG_B64, 'base64')
+
+/** 指定宽高的合法 PNG（用来验证按参考图比例出图） */
+function makePng(w, h) {
+  const crc32 = (buf) => {
+    let c, crc = 0xffffffff
+    for (let n = 0; n < buf.length; n += 1) {
+      c = (crc ^ buf[n]) & 0xff
+      for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      crc = (crc >>> 8) ^ c
+    }
+    return (crc ^ 0xffffffff) >>> 0
+  }
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length)
+    const t = Buffer.from(type, 'ascii')
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data])))
+    return Buffer.concat([len, t, data, crc])
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2
+  const stride = w * 3 + 1
+  const raw = Buffer.alloc(stride * h)
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const o = y * stride + 1 + x * 3
+      raw[o] = 20; raw[o + 1] = 110; raw[o + 2] = 200
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0)),
+  ])
+}
 
 function installFetchMock(t, handler) {
   const original = globalThis.fetch
@@ -227,6 +262,55 @@ test('imagegen 总开关关闭：工具明确报"未启用"，不发上游请求
   assert.equal(calls.length, 0, '关闭时不打上游')
 })
 
+test('imagegen 参考图允许专用临时目录但拒绝临时根及旁支目录', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qqbot-image-roots-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const imagegenTmp = path.join(root, 'imagegen')
+  const unrelated = path.join(root, 'incoming', 'image.png')
+  const generated = path.join(imagegenTmp, 'generated.png')
+  const imagegenSubdir = path.join(imagegenTmp, 'nested')
+  fs.mkdirSync(path.dirname(unrelated), { recursive: true })
+  fs.mkdirSync(imagegenSubdir, { recursive: true })
+  fs.writeFileSync(unrelated, PNG)
+  fs.writeFileSync(generated, PNG)
+
+  assert.equal(resolveAllowedImage(generated, [], { dataDir: root, imagegenTmpDir: imagegenTmp }), generated)
+  assert.throws(() => resolveAllowedImage(unrelated, [], { dataDir: root, imagegenTmpDir: imagegenTmp }), /白名单/)
+  assert.throws(() => resolveAllowedImage(imagegenSubdir, [], { dataDir: root, imagegenTmpDir: imagegenTmp }), /不是文件/)
+})
+
+test('imagegen 接受当前轮入站图片快照、拒绝同临时根的其他文件', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  const source = path.join(h.dataDir, 'source.png')
+  fs.writeFileSync(source, PNG)
+  const event = groupAtEvent({ text: '改一下这张图', messageId: 808 })
+  event.message.push({ type: 'image', data: { file: source } })
+  await emitRaw(h.kernel, event)
+  const prompt = await waitFor(() => h.ctx._prompts.at(-1), { label: '入站图片回合' })
+  h.ctx.emit('session/event', { id: prompt.sessionId }, { type: 'turn/start' })
+  const turn = h.kernel.turnBySession.get(prompt.sessionId)
+  const incoming = turn.imagePaths[0]
+  assert.ok(incoming.includes(`${path.sep}dsh-onebot-qq${path.sep}incoming${path.sep}`))
+  assert.ok(prompt.content[0].text.includes(`[图: ${incoming}]`), '模型收到的本轮图片路径要和工具允许路径一致')
+
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  const exec = { agent: { session: { id: prompt.sessionId } } }
+  const result = await tool.execute({ prompt: '改成水彩', image: incoming, target: `group:${GROUP_ID}` }, exec)
+  assert.equal(result.mode, 'edit', '本轮收到的图片应可直接用于图生图')
+  assert.equal(calls.length, 1)
+
+  const incomingRoot = path.join(os.tmpdir(), 'dsh-onebot-qq', 'incoming')
+  const unrelated = path.join(incomingRoot, `other-turn-${process.pid}-${Date.now()}.png`)
+  fs.mkdirSync(incomingRoot, { recursive: true })
+  fs.writeFileSync(unrelated, PNG)
+  t.after(() => fs.rmSync(unrelated, { force: true }))
+  await assert.rejects(tool.execute({ prompt: '再试一次', image: unrelated, target: `group:${GROUP_ID}` }, exec), /白名单/)
+  assert.equal(calls.length, 1, '其他轮次的入站临时文件不得发送到上游')
+})
+
 test('imagegen 无凭据：给出可操作的中文错误（环境变量/credentials）', async (t) => {
   const h = await bootImagegen(t) // baseConfig 的 credentials.gptImage.apiKey 为空
   const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
@@ -243,6 +327,21 @@ test('imagegen 参考图白名单：白名单外的本地图在请求上游前�
   fs.writeFileSync(outside, PNG)
   await assert.rejects(() => tool.execute({ prompt: '改图', image: outside }), /白名单/)
   assert.equal(calls.length, 0, '白名单外参考图不打上游')
+})
+
+test('imagegen 参考图白名单内的非图片文件：在请求上游前被拒', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const calls = installFetchMock(t, () => jsonResponse({ data: [] }))
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  const fixture = path.join(h.dataDir, 'workspace', 'not-an-image.png')
+  fs.writeFileSync(fixture, '{"not":"an image"}')
+  const outside = path.join(h.dataDir, 'outside-image-roots.png')
+  fs.writeFileSync(outside, PNG)
+  await assert.rejects(() => tool.execute({ prompt: '改图', image: outside }), /白名单/)
+  await assert.rejects(() => tool.execute({ prompt: '改图', image: fixture }), /不是支持的图片文件/)
+  assert.equal(calls.length, 0, '白名单内非图片文件不打上游')
 })
 
 test('imagegen 成功生成 → 发到会话；冷却内第二次返回 blocked（不生成、不排队、不重试）', async (t) => {
@@ -265,6 +364,77 @@ test('imagegen 成功生成 → 发到会话；冷却内第二次返回 blocked�
   assert.equal(calls.length, 1, '冷却中不再打上游（不花钱）')
 })
 
+test('/draw 群聊必须 @ 本机：未 @ 静默忽略，@ 后直接生图并发稍等回执', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const calls = installFetchMock(t, (url, opts) => {
+    assert.ok(url.endsWith('/images/generations'))
+    const body = JSON.parse(String(opts.body))
+    assert.equal(body.prompt, '一只在月球上喝茶的猫')
+    return jsonResponse({ data: [{ b64_json: PNG_B64 }] })
+  })
+
+  await emitRaw(h.kernel, groupAtEvent({
+    text: '/draw 一只在月球上喝茶的猫', messageId: 501, userId: 20002, at: false,
+  }))
+  assert.equal(calls.length, 0, '群聊未 @ 本机时不触发生图')
+  assert.equal(h.sent.length, 0, '未 @ 时不发送任何提示')
+
+  await emitRaw(h.kernel, groupAtEvent({
+    text: '/draw 一只在月球上喝茶的猫', messageId: 502, userId: 20002, at: true,
+  }))
+  assert.equal(calls.length, 1, '只直接调用一次生图上游')
+  assert.equal(h.ctx._prompts.length, 0, '斜杠命令不提交聊天模型')
+  assert.deepEqual(h.sent.map((s) => s.kind), ['msg', 'media'], '成功时先发开始绘制回执，再发送生成图片')
+  assert.match(h.sent[0].wire, /在画了|稍等/, '触发后给出开始绘制提示')
+  assert.equal(h.sent[0].target, `group:${GROUP_ID}`)
+  assert.equal(h.sent[1].target, `group:${GROUP_ID}`)
+})
+
+test('/draw 冷却拦截时直接回一句、不再请求上游', async (t) => {
+  const h = await bootImagegen(t, {
+    imagegen: { cooldownMs: 60 },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  await emitRaw(h.kernel, groupAtEvent({ text: '/draw 第一张', messageId: 503, userId: 20002, at: true }))
+  assert.equal(calls.length, 1)
+  await emitRaw(h.kernel, groupAtEvent({ text: '/draw 第二张', messageId: 504, userId: 20002, at: true }))
+  assert.equal(calls.length, 1, '冷却内不再请求上游')
+  assert.equal(h.ctx._prompts.length, 0, '两条命令均不启动聊天模型')
+  assert.equal(h.sent.filter((s) => s.kind === 'msg').length, 2, '第一次开始提示 + 第二次冷却提示')
+  assert.equal(h.sent.at(-1)?.target, `group:${GROUP_ID}`)
+})
+
+test('/draw 上游失败只回一次说明，不抛回命令分发器、不重试', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  let calls = 0
+  installFetchMock(t, () => {
+    calls += 1
+    return jsonResponse({ error: { message: '测试失败' } }, 500)
+  })
+  await emitRaw(h.kernel, groupAtEvent({ text: '/draw 测试', messageId: 506, userId: 20002, at: true }))
+  assert.equal(calls, 1, '失败不重试')
+  assert.equal(h.ctx._prompts.length, 0, '不启动聊天模型')
+  assert.deepEqual(h.sent.map((s) => s.kind), ['msg', 'msg'], '先发开始提示，再发失败说明')
+  assert.match(h.sent.at(-1)?.wire || '', /测试失败/, '命令回执包含失败原因')
+})
+
+test('/draw 缺提示词时提示用法并截断，不启动聊天模型', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const calls = installFetchMock(t, () => { throw new Error('不应请求生图上游') })
+  await emitRaw(h.kernel, groupAtEvent({ text: '/draw', messageId: 507, userId: 20002, at: true }))
+  assert.equal(calls.length, 0)
+  assert.equal(h.ctx._prompts.length, 0)
+  assert.equal(h.sent.at(-1)?.kind, 'msg')
+  assert.match(h.sent.at(-1)?.wire || '', /用法：\/draw 提示词/)
+})
+
 test('imagegen 上游失败：零重试 + 插件自己如实代答一句（不吞错）', async (t) => {
   const h = await bootImagegen(t, {
     credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
@@ -278,6 +448,23 @@ test('imagegen 上游失败：零重试 + 插件自己如实代答一句（不�
   await assert.rejects(() => tool.execute({ prompt: '一只猫', target: `group:${GROUP_ID}` }), /不要重试|失败/)
   assert.equal(calls, 1, '失败零重试（只请求一次）')
   assert.ok(h.sent.some((s) => s.kind === 'msg'), '插件自己发了一句失败说明（不哑火）')
+  assert.match(h.sent.filter((s) => s.kind === 'msg').at(-1)?.wire || '', /boom/, '聊天式生图失败回执包含失败原因')
+})
+
+test('生图失败回执：错误摘要最多 100 字且过滤 API Key', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'sk-secret-key-value-123456', model: 'gpt-image-2' } },
+  })
+  installFetchMock(t, () => jsonResponse({
+    error: { message: `拒绝请求，API Key sk-secret-key-value-123456 ${'错误'.repeat(80)}` },
+  }, 500))
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  await assert.rejects(() => tool.execute({ prompt: '一只猫', target: `group:${GROUP_ID}` }), /不要重试/)
+  const message = h.sent.filter((s) => s.kind === 'msg').at(-1)?.wire || ''
+  assert.ok(message.includes('拒绝请求'), '保留有用错误摘要')
+  assert.ok(!message.includes('sk-secret-key-value-123456'), '不回显配置中的 API Key')
+  const detail = message.match(/画失败了…等会儿再试（(.+)）/)?.[1] || ''
+  assert.ok([...detail].length <= 100, '错误摘要按 100 个码点截断')
 })
 
 test('imagegen openai-chat 协议：chat/completions 返回 base64 图片 → 落盘并发出', async (t) => {
@@ -442,21 +629,24 @@ test('imagegen 异步任务失败：把上游原因抛出、不重试', async (t
   assert.ok(h.sent.some((s) => s.kind === 'msg'), '插件自己如实代答一句失败说明')
 })
 
-test('imagegen 六种比例×1k/2k、默认low与显式high、非法参数不提交', async (t) => {
+test('imagegen 六种比例×1k/2k/4k、默认low与显式high、非法参数不提交', async (t) => {
   const presets = { '1:1': [1024,1024], '16:9': [1536,864], '9:16': [864,1536], '3:4': [864,1152], '4:3': [1152,864], '21:9': [1568,672] }
+  // 4K 不按 1K 翻倍，固定长边 3840（16:9 翻倍会到 6144x3456，出图过慢易被拒）
+  const presets4k = { '1:1': '3840x3840', '16:9': '3840x2160', '9:16': '2160x3840', '3:4': '2880x3840', '4:3': '3840x2880', '21:9': '3840x1648' }
   for (const [ratio, dims] of Object.entries(presets)) {
-    for (const tier of ['1k', '2k']) {
+    for (const tier of ['1k', '2k', '4k']) {
       const h = await bootImagegen(t, { imagegen: { qualitySizeTiers: true }, credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } } })
       const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
       const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
       await assert.rejects(() => tool.execute({ prompt: '猫', aspect_ratio: '2:3' }), /aspect_ratio/)
-      await assert.rejects(() => tool.execute({ prompt: '猫', resolution: '4k' }), /resolution/)
+      await assert.rejects(() => tool.execute({ prompt: '猫', resolution: '8k' }), /resolution/)
       await assert.rejects(() => tool.execute({ prompt: '猫', quality: 'ultra' }), /quality/)
       assert.equal(calls.length, 0)
-      await tool.execute({ prompt: '猫', aspect_ratio: ratio, resolution: tier, ...(tier === '2k' ? { quality: 'high' } : {}) })
+      await tool.execute({ prompt: '猫', aspect_ratio: ratio, resolution: tier, ...(tier === '1k' ? {} : { quality: 'high' }) })
       const body = JSON.parse(calls[0].opts.body)
-      assert.equal(body.size, dims.map((n) => n * (tier === '2k' ? 2 : 1)).join('x'))
-      assert.equal(body.quality, tier === '2k' ? 'high' : 'low')
+      const expected = tier === '4k' ? presets4k[ratio] : dims.map((n) => n * (tier === '2k' ? 2 : 1)).join('x')
+      assert.equal(body.size, expected, `${ratio} ${tier}`)
+      assert.equal(body.quality, tier === '1k' ? undefined : 'high', '没传 quality 就不该塞默认值')
     }
   }
 })
@@ -471,41 +661,70 @@ test('imagegen 质量档位：low/medium/high 均可显式透传', async (t) => 
   }
 })
 
-test('avatar：QQ 头像下载 → 缓存复用（第二次不再下载）', async (t) => {
+test('配置热重载同步适配器头像缓存目录与时长', async (t) => {
+  const h = await bootKernel({ config: { pluginConfig: { imagegen: { avatarDir: 'avatars-first', avatarCacheHours: 18 } } } })
+  t.after(() => h.dispose())
+  assert.equal(h.kernel.onebot.avatarDir, path.join(h.dataDir, 'avatars-first'))
+  assert.equal(h.kernel.onebot.avatarCacheHours, 18)
+
+  const raw = JSON.parse(fs.readFileSync(h.configPath, 'utf8'))
+  raw.pluginConfig.imagegen.avatarDir = 'avatars-next'
+  raw.pluginConfig.imagegen.avatarCacheHours = 3
+  fs.writeFileSync(h.configPath, `${JSON.stringify(raw, null, 2)}\n`)
+  await h.kernel.reloadConfig()
+  assert.equal(h.kernel.onebot.avatarDir, path.join(h.dataDir, 'avatars-next'))
+  assert.equal(h.kernel.onebot.avatarCacheHours, 3)
+})
+
+test('avatar 工具统一委托适配器按 QQ 号取头像', async (t) => {
   const h = await bootImagegen(t)
-  let calls = 0
-  installFetchMock(t, () => {
-    calls += 1
-    return new Response(Buffer.concat([PNG, Buffer.alloc(200, 1)]), { status: 200, headers: { 'content-type': 'image/png' } })
-  })
   const tool = h.ctx._registeredTools.get('mcp__qq__avatar')
-  assert.ok(tool, '应注册 avatar')
-  const r1 = await tool.execute({ target: `group:${GROUP_ID}`, user: '50001' })
-  assert.ok(String(r1).length > 0)
-  assert.equal(calls, 1)
-  await tool.execute({ target: `group:${GROUP_ID}`, user: '50001' })
-  assert.equal(calls, 1, '缓存命中不重复下载')
+  const calls = []
+  h.kernel.onebot.fetchAvatar = async (...args) => {
+    calls.push(args)
+    return { ok: true, target: args[0], user: args[1] }
+  }
+  const result = await tool.execute({ target: `group:${GROUP_ID}`, user: '奶茶' })
+  assert.deepEqual(calls, [[`group:${GROUP_ID}`, '奶茶']])
+  assert.deepEqual(result, { ok: true, target: `group:${GROUP_ID}`, user: '奶茶' })
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 额外请求字段（extraBody，JSON）：不同平台字段不同，由用户在控制台自己补
 // ─────────────────────────────────────────────────────────────────────────────
 
-test('imagegen 档位默认关闭：请求体不带 quality/size，显式传参也不上送', async (t) => {
+test('imagegen 档位默认关闭：未明确尺寸时不传 size/quality，显式画幅仍由档位控制', async (t) => {
   const h = await bootImagegen(t, {
     credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
   })
   const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
   const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
-  const r = await tool.execute({ prompt: '一只猫', quality: 'high', resolution: '2k', aspect_ratio: '16:9', target: `group:${GROUP_ID}` })
+  const r = await tool.execute({ prompt: '一只猫', quality: 'high', target: `group:${GROUP_ID}` })
   const body = JSON.parse(String(calls[0].opts.body))
-  assert.deepEqual(Object.keys(body).sort(), ['model', 'n', 'prompt'], `档位关闭时不上送 quality/size：${Object.keys(body)}`)
+  assert.deepEqual(Object.keys(body).sort(), ['model', 'n', 'prompt'], `未明确尺寸时不应附带 size：${Object.keys(body)}`)
   assert.equal('watermark' in body, false)
+  assert.equal('quality' in body, false)
   assert.equal('quality' in r, false, '结果不回报质量档位')
-  assert.equal('size' in r, false, '结果不回报尺寸档位')
+  assert.equal('size' in r, false, '未明确尺寸时不回报请求尺寸')
 })
 
-test('imagegen 档位打开：请求体带 quality/size，留空不多发字段', async (t) => {
+test('imagegen 工具说明与档位配置一致：开启时模型能看到应传质量和尺寸', async (t) => {
+  const enabled = await bootImagegen(t, {
+    imagegen: { qualitySizeTiers: true },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const enabledTool = enabled.ctx._registeredTools.get('mcp__qq__generate_image')
+  assert.match(enabledTool.description, /没有明确尺寸或比例时不传 size/)
+  assert.doesNotMatch(enabledTool.description, /质量\/尺寸档位.*不要传/)
+
+  const disabled = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const disabledTool = disabled.ctx._registeredTools.get('mcp__qq__generate_image')
+  assert.match(disabledTool.description, /没有明确尺寸或比例时不传 size/)
+})
+
+test('imagegen 档位打开但未指定：文生图不传 size/quality，交给上游默认', async (t) => {
   const h = await bootImagegen(t, {
     imagegen: { qualitySizeTiers: true },
     credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
@@ -514,8 +733,22 @@ test('imagegen 档位打开：请求体带 quality/size，留空不多发字段'
   const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
   await tool.execute({ prompt: '一只猫', target: `group:${GROUP_ID}` })
   const body = JSON.parse(String(calls[0].opts.body))
-  assert.deepEqual(Object.keys(body).sort(), ['model', 'n', 'prompt', 'quality', 'size'], `不应有多余字段：${Object.keys(body)}`)
+  assert.deepEqual(Object.keys(body).sort(), ['model', 'n', 'prompt'], `未指定时不应补 size/quality：${Object.keys(body)}`)
+  assert.equal('quality' in body, false)
+  assert.equal('size' in body, false)
   assert.equal('watermark' in body, false)
+})
+
+test('imagegen 结果回报实际像素尺寸', async (t) => {
+  const h = await bootImagegen(t, {
+    imagegen: { qualitySizeTiers: true },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  const result = await tool.execute({ prompt: '一只猫', aspect_ratio: '16:9', target: `group:${GROUP_ID}` })
+  assert.equal(result.size, '1536x864')
+  assert.equal(result.actualSize, '1x1')
 })
 
 test('imagegen 额外字段：{"watermark": false} → 文生图 JSON 带上（sensenova 关水印）', async (t) => {
@@ -539,7 +772,7 @@ test('imagegen 额外字段：任意平台字段（quality/style/数字）都能
   const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
   await tool.execute({ prompt: '一只猫', target: `group:${GROUP_ID}` })
   const body = JSON.parse(String(calls[0].opts.body))
-  assert.equal(body.quality, 'low', '默认质量优先于额外字段')
+  assert.equal(body.quality, 'hd', '工具没指定质量时，extraBody 的值原样上送')
   assert.equal(body.style, 'vivid')
   assert.equal(body.n, 2, '用户写的值应覆盖默认 n=1')
 })
@@ -559,9 +792,103 @@ test('imagegen 额外字段：图生图逐项追加到 multipart（布尔转字�
   const edit = calls.find((c) => c.url.endsWith('/images/edits'))
   assert.ok(edit, '应请求 /images/edits')
   assert.equal(edit.opts.body.get('watermark'), 'false', '布尔应转成字符串 false')
-  assert.equal(edit.opts.body.get('quality'), 'low')
-  assert.equal(edit.opts.body.getAll('size').length, 1, 'multipart 尺寸只追加一次')
+  assert.equal(edit.opts.body.get('quality'), 'hd', '工具没指定质量时沿 extraBody')
+  assert.equal(edit.opts.body.get('size'), null, '未指定画幅时 extraBody 中的 size 也不应覆盖参考图比例')
   assert.equal(edit.opts.body.get('model'), 'gpt-image-2')
+})
+
+test('imagegen 图生图显式指定比例时传 multipart size', async (t) => {
+  const h = await bootImagegen(t, {
+    imagegen: { qualitySizeTiers: true },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const refDir = path.join(h.dataDir, 'qq-refs')
+  fs.mkdirSync(refDir, { recursive: true })
+  const ref = path.join(refDir, 'ref.png')
+  fs.writeFileSync(ref, PNG)
+  const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  await tool.execute({ prompt: '改成横图', image: ref, aspect_ratio: '16:9' })
+  assert.equal(calls[0].opts.body.get('size'), '1536x864')
+})
+
+test('imagegen 图生图按参考图真实比例出图：16:9 参考图不会被压成 3:2 或 1:1', async (t) => {
+  const h = await bootImagegen(t, {
+    imagegen: { qualitySizeTiers: true },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const refDir = path.join(h.dataDir, 'qq-refs')
+  fs.mkdirSync(refDir, { recursive: true })
+  const ref = path.join(refDir, 'wide.png')
+  fs.writeFileSync(ref, makePng(960, 540))
+  const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  await tool.execute({ prompt: '换个背景', image: ref, resolution: '1k' })
+  assert.equal(calls[0].opts.body.get('size'), '1536x864', '按参考图 16:9 放到 1k 长边')
+})
+
+test('imagegen 图生图按参考图真实比例出图：4:3 参考图 + 4k', async (t) => {
+  const h = await bootImagegen(t, {
+    imagegen: { qualitySizeTiers: true },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const refDir = path.join(h.dataDir, 'qq-refs')
+  fs.mkdirSync(refDir, { recursive: true })
+  const ref = path.join(refDir, 'four-three.png')
+  fs.writeFileSync(ref, makePng(800, 600))
+  const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  await tool.execute({ prompt: '改成水彩', image: ref, resolution: '4k' })
+  assert.equal(calls[0].opts.body.get('size'), '3840x2880', '4k 长边 3840、保持 4:3')
+})
+
+test('imagegen 文生图 4k 未指定比例时仍是方图', async (t) => {
+  const h = await bootImagegen(t, {
+    imagegen: { qualitySizeTiers: true },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  await tool.execute({ prompt: '一只猫', resolution: '4k' })
+  assert.equal(JSON.parse(String(calls[0].opts.body)).size, '3840x3840')
+})
+
+test('imagegen 图生图：使用标准 /images/edits multipart 请求', async (t) => {
+  const h = await bootImagegen(t, {
+    imagegen: { qualitySizeTiers: true },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const refDir = path.join(h.dataDir, 'qq-refs')
+  fs.mkdirSync(refDir, { recursive: true })
+  const ref = path.join(refDir, 'ref.png')
+  fs.writeFileSync(ref, PNG)
+  const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  const r = await tool.execute({ prompt: '把背景改成纯白色，角色不变，输出横图', image: ref, aspect_ratio: '16:9', target: `group:${GROUP_ID}` })
+  assert.equal(r.ok, true)
+  assert.equal(r.mode, 'edit')
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].url.endsWith('/images/edits'))
+  assert.equal(calls[0].opts.body.get('model'), 'gpt-image-2')
+  assert.equal(calls[0].opts.body.get('size'), '1536x864')
+})
+
+test('imagegen 图生图：上游参数错误原样报出、不重试', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const refDir = path.join(h.dataDir, 'qq-refs')
+  fs.mkdirSync(refDir, { recursive: true })
+  const ref = path.join(refDir, 'ref.png')
+  fs.writeFileSync(ref, PNG)
+  let calls = 0
+  installFetchMock(t, () => {
+    calls += 1
+    return jsonResponse({ error: { message: '451 image_unsafe' } }, 400)
+  })
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  await assert.rejects(() => tool.execute({ prompt: '改图', image: ref, target: `group:${GROUP_ID}` }), /image_unsafe/)
+  assert.equal(calls, 1, '标准 edits 请求失败后不重试其他接口')
 })
 
 test('imagegen 额外字段：JSON 写错 → 立刻报清晰错误、不打上游、不占冷却', async (t) => {
@@ -644,6 +971,22 @@ test('list_images：limit 截断 + 非法 where / 越界 dir 报错', async (t) 
   assert.equal(r.truncated, true)
   await assert.rejects(() => tool.execute({ where: 'nope' }), /where 只能是/)
   await assert.rejects(() => tool.execute({ where: 'refs', dir: '../../etc' }), /不能跳出/)
+})
+
+test('list_images：limit 恰好列完时不标 truncated', async (t) => {
+  const h = await bootImagegen(t, {})
+  const refDir = path.join(h.dataDir, 'qq-refs')
+  fs.mkdirSync(refDir, { recursive: true })
+  for (let i = 0; i < 2; i += 1) fs.writeFileSync(path.join(refDir, `恰好${i}.png`), PNG)
+  const tool = h.ctx._registeredTools.get('mcp__qq__list_images')
+  const r = await tool.execute({ where: 'refs', limit: 2 })
+  assert.equal(r.items.length, 2)
+  assert.equal(r.truncated, false)
+  assert.equal(r.note, undefined)
+  const all = await tool.execute({ limit: 2 })
+  assert.equal(all.truncated, false, '后续范围为空不算截断')
+  fs.writeFileSync(path.join(h.dataDir, 'workspace', 'extra.png'), PNG)
+  assert.equal((await tool.execute({ limit: 2 })).truncated, true, '后续范围有图才算截断')
 })
 
 test('list_images：默认 all 覆盖 workbooks/workspace/uploads/avatars 里存在的目录', async (t) => {

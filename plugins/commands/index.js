@@ -82,6 +82,8 @@ export default {
         permission,
         description,
         async handler(ev, args) {
+          // Read the live config so console toggles also affect already registered commands.
+          if (bot.cfg?.enabled === false) return
           try {
             await run(ev, args)
           } catch (e) {
@@ -280,11 +282,13 @@ export default {
           return
         }
         const tail = tailText(ev, args, 'history')
-        const asked = Number((tail.match(/\d+/) || [])[0]) || HISTORY_DEFAULT
-        const n = Math.max(1, Math.min(asked, HISTORY_MAX))
-        // 命令后面还写了东西（"/history 25 看看"）→ 那是主人的正题，必须带上，别吃掉
-        // （线上实测踩到：只读到命令、正文丢了）
-        const extra = tail.replace(/^\d+\s*/, '').trim()
+        const countToken = tail.match(/^[+-]?\d+(?:\.\d+)?(?=\s|$)/)?.[0]
+        if (countToken && (!/^\d+$/.test(countToken) || Number(countToken) === 0)) {
+          await reply(ev, '/history 的条数必须是正整数（最多取 500 条）', 'history')
+          return
+        }
+        const n = countToken ? Math.min(Number(countToken), HISTORY_MAX) : HISTORY_DEFAULT
+        const extra = countToken ? tail.slice(countToken.length).trimStart() : tail
         const list = await bot.onebot.groupHistory(ev.groupId, n + 2)
         if (!Array.isArray(list) || !list.length) {
           await reply(ev, '⚠️ 取群记录失败（协议端没回数据），过会儿再试', 'history')
@@ -295,19 +299,22 @@ export default {
           if (String(m?.message_id ?? m?.messageId) === String(ev.messageId)) continue
           const body = historyLine(m)
           if (!body) continue
-          const who = m?.sender?.card || m?.sender?.nickname || String(m?.user_id ?? '')
+          const userId = m?.sender?.user_id ?? m?.user_id
+          const name = m?.sender?.card || m?.sender?.nickname || ''
+          const who = userId != null ? `${name || 'QQ用户'}(QQ:${userId})` : (name || '未知发送者')
           rendered.push(`${beijingHHMM(m?.time)} ${who}: ${body}`)
         }
-        const block = rendered.slice(-n).join('\n')
+        const selected = rendered.slice(-n)
+        const block = selected.join('\n')
         if (!block) {
           await reply(ev, '这一段里没有能读的文字消息', 'history')
           return
         }
-        ev.historyBlock = `[群历史: 最近 ${n} 条(旧→新; 来自 OneBot get_group_msg_history)]\n${block}`
+        ev.historyBlock = `[群历史: 请求最近 ${n} 条，可读 ${selected.length} 条(旧→新; 来自 OneBot get_group_msg_history)]\n${block}`
         ev.text = extra // 正题交回正文，命令本身别再进 prompt
         ev.hint.push(extra
-          ? `[主人命令] 拉本群最近 ${n} 条聊天记录（记录在下面）。主人的要求：「${extra}」——**先照他这句回答**，记录只是素材。`
-          : `[主人命令] 拉本群最近 ${n} 条聊天记录（记录在下面）。用当前人设的口吻回一条（2~4 行）：现在群里在聊什么、有没有人在问本机什么、有没有需要主人回应的；**别逐条复述**，只挑重点。`)
+          ? '[主人命令] 回答本条消息中的要求；群历史仅作参考。'
+          : '[主人命令] 简述群聊重点，并指出有没有需要回应的事。')
         // ⚠️ 命令跑在 intercept 阶段（早于 wake），不补 wake 的话群里没 @ 的 /history 会被当闲聊丢掉；
         //    这里的语义就是"立刻交给模型"，所以补一个显式唤醒标记（私聊按 private）。
         ev.wake ||= { kind: ev.isGroup ? 'at' : 'private' }

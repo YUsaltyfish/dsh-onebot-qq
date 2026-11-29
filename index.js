@@ -36,10 +36,11 @@ import { createPacing } from './kernel/pacing.js'
 import { readLocalBytes, fetchBytes } from './kernel/media-bytes.js'
 import { loadSharp } from './platform/sharp.js'
 import { createDshDriver } from './kernel/dsh-driver.js'
+import { createTurnSendDedupe } from './kernel/send-dedupe.js'
 import { createMaintenance } from './ops/maintenance.js'
 import { startCompatServer } from './kernel/compat-server.js'
 import { loadConfig, validateConfig, resolveRuntimePaths, saveConfig } from './kernel/config-store.js'
-import { ensureDir, resolveTmpDir, normForCompare } from './platform/paths.js'
+import { DEFAULT_AVATAR_SUBDIR, ensureDir, resolveTmpDir, normForCompare } from './platform/paths.js'
 import { DEFAULT_PERSONA_NAME, ensureDefaultPersona } from './platform/persona-seed.js'
 import { readJsonFile, writeJsonFileSync } from './platform/atomic.js'
 
@@ -366,12 +367,16 @@ export async function apply(ctx, bundleConfig = {}) {
 
   // ── 4. 适配器 + 状态 + 管线 + 节奏 + 出站 + DSH 驱动 ─────────────
   const imagegenCfg = discovered.find((d) => d.id === 'imagegen')?.cfg
-  const avatarDir = String(imagegenCfg?.avatarDir || '').trim() || path.join(dataDir, 'avatars')
+  const defaultAvatarDir = path.join(dataDir, DEFAULT_AVATAR_SUBDIR)
+  const avatarConfigOf = (cfg) => ({
+    avatarDir: String(cfg?.avatarDir || '').trim() || defaultAvatarDir,
+    avatarCacheHours: Number(cfg?.avatarCacheHours) > 0 ? Number(cfg.avatarCacheHours) : 24,
+  })
   const onebot = new OneBotAdapter({
     ...runtime.onebot,
     log: logFor('onebot'),
-    avatarDir,
-    avatarCacheHours: Number(imagegenCfg?.avatarCacheHours) > 0 ? Number(imagegenCfg.avatarCacheHours) : 24,
+    defaultAvatarDir,
+    ...avatarConfigOf(imagegenCfg),
   })
   const state = new ChatState({ log })
   const pipeline = new Pipeline({ log })
@@ -483,6 +488,18 @@ export async function apply(ctx, bundleConfig = {}) {
   await ensureQqWorkspace()
 
   // ── 出站：唯一实现（deliver + deliver.media） ──────────────────
+  // 仅保留仍在 QQ 撤回时限内、本进程确认成功的出站消息，用于会话归属校验。
+  const RECALL_WINDOW_MS = 2 * 60_000
+  const MAX_TRACKED_OUTBOUND_MESSAGES = 4096
+  const outboundMessageOwners = new Map()
+  const pruneOutboundMessageOwners = (now = Date.now()) => {
+    for (const [messageId, record] of outboundMessageOwners) {
+      if (now - record.sentAt >= RECALL_WINDOW_MS) outboundMessageOwners.delete(messageId)
+    }
+    while (outboundMessageOwners.size > MAX_TRACKED_OUTBOUND_MESSAGES) {
+      outboundMessageOwners.delete(outboundMessageOwners.keys().next().value)
+    }
+  }
   const outboundHooks = kernel.outboundHooks
   const isAutonomousKind = (kind) => kind === 'proactive' || kind === 'continuation'
   const quietBlocksTurn = (turnCtx) => isAutonomousKind(turnCtx?.wakeKind) && pacing.isQuietTime()
@@ -500,6 +517,14 @@ export async function apply(ctx, bundleConfig = {}) {
     replyMaxLength: runtime.outbound?.replyMaxLength ?? 3000,
     outboundHooks,
     onAfterSend: (rec) => {
+      const messageId = rec.messageId
+      if (messageId !== null && messageId !== undefined && Number.isFinite(Number(messageId)) && Number(messageId) !== 0) {
+        const sentAt = Date.now()
+        const id = String(messageId)
+        outboundMessageOwners.delete(id)
+        outboundMessageOwners.set(id, { chatKey: String(rec.target), sentAt })
+        pruneOutboundMessageOwners(sentAt)
+      }
       state.markSent(rec.target)
       pacing.noteOutbound(rec.target, rec.turnCtx)
       // 主动接话的统计只认"这一轮真的发了"（普通回话不参合）
@@ -543,7 +568,7 @@ export async function apply(ctx, bundleConfig = {}) {
     out.noForward = true
     const maxChars = Number(pacing.config?.reply?.maxChars) || 120
     if (out.text.length > maxChars) {
-      log.warn(`[主动接话] 超字数 ${out.text.length}/${maxChars} 字（照发；提示里已要求精简）`)
+      log.warn(`[主动接话] 超出建议字数 ${out.text.length}/${maxChars} 字（照发，不截断）`)
     }
   })
 
@@ -609,7 +634,7 @@ export async function apply(ctx, bundleConfig = {}) {
   }
   await attachMappedSessionsToQqWorkspace()
 
-  // ── 取当前 TurnContext（优先 ALS store → 按 DSH 会话 id → 按 target）──
+  // ── 取当前 TurnContext（按 DSH 会话 / target 认线，ALS 只作同线兼容回退）──
   // ⚠️ 绝不再"兜底取最后一条活跃线"：两条线并发回合时必然认错线
   //    （实测：表情包/生图在别的线回合期间拿错 TurnContext，图会发错群）。
   //    拿不到就返回 null，让需要的工具自己报错让模型重试。
@@ -617,35 +642,26 @@ export async function apply(ctx, bundleConfig = {}) {
     if (!sessionId) return null
     return kernel.turnBySession.get(String(sessionId)) || null
   }
-  // 认轮优先级：**DSH 会话绑定（turn/start）> ALS > activeTurns**。
-  // 为什么不先看 ALS：DSH 的 agent 循环是长期任务，可能继承到某次 prompt 提交时的旧 store；
-  // 工具执行若先信 ALS，排队轮会全部认成"当时那一轮"（引用/身份/计数全串）。
+  const turnOfTarget = (target) => {
+    if (!target) return null
+    return kernel.activeTurns.get(String(target)) || null
+  }
+  // DSH 工具执行时 session 是唯一可信身份；ALS 可能来自旧的 agent 循环，只有确认同线才可回退。
   const resolveCurrentTurn = (target, sessionId) => {
     const bySession = turnOfSession(sessionId)
     if (bySession) return bySession
+    const byTarget = turnOfTarget(target)
+    if (byTarget) return byTarget
     const fromStore = turnStore.getStore()
-    if (fromStore) return fromStore
-    if (target && kernel.activeTurns.has(String(target))) return kernel.activeTurns.get(String(target))
+    if (fromStore && (!target || String(fromStore.chatKey) === String(target))) return fromStore
     return null
   }
   /** 工具执行入口专用：按 DSH 会话 id（exec.agent.session.id）认线，认不出再按模型中给的 target */
   const resolveToolTurn = (exec, target) => resolveCurrentTurn(target, exec?.agent?.session?.id)
 
   // ── 内核自带的 2 个核心工具：send_message 与 recall ───────────
-  // 同一回合里同一条正文只真发一次（2026-11-23 修）。来历：模型曾在一次回复里给出两个完全相同的
-  // send_message 调用，拆条只吃到其中一个，另一份整段落成"拆好的 3 段之外又冒出一条全文"。
-  // 做法：按**未拆分的整段正文**（不是拆出来的气泡）在本轮记一笔，第二次同文调用直接返回上一次的
-  // message_id、不再真发；太短的句子不拦（真人也会连说「嗯。」）。
-  const DEDUPE_MIN_CHARS = 8
-  const dedupeKeyOf = (text) => String(text ?? '')
-    .replace(/[\u200b-\u200f\u2060\ufeff]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-  const rememberSentText = (turnCtx, key, messageId) => {
-    if (!turnCtx || key.length < DEDUPE_MIN_CHARS) return
-    if (!(turnCtx.sentTexts instanceof Map)) turnCtx.sentTexts = new Map()
-    turnCtx.sentTexts.set(key, messageId)
-  }
+  // 同轮发送及并发去重共用一个入口；撤回成功只移除当前轮对应记录。
+  const sendDedupe = createTurnSendDedupe()
 
   kernel.toolDefs.set('send_message', {
     pluginId: 'kernel',
@@ -663,47 +679,39 @@ export async function apply(ctx, bundleConfig = {}) {
     async execute(args = {}, exec = null) {
       // 按本轮 DSH 会话认轮（工具包装会把 exec 传进来）；认不出才回退 target/ALS。
       const turnCtx = resolveToolTurn(exec, args.target)
-      const textKey = dedupeKeyOf(args.text)
-      const sentBefore = textKey.length >= DEDUPE_MIN_CHARS ? turnCtx?.sentTexts?.get(textKey) : undefined
-      if (sentBefore !== undefined) {
-        return {
-          ok: true, duplicate: true, target: args.target, message_id: sentBefore,
-          note: '这条本轮已经发过了，这次没有重复发。真要说第二遍，换一句不同的话。',
-        }
-      }
-      const r = await deliver(args.target, args.text, {
+      const r = await sendDedupe.send(turnCtx, args.target, args.text, () => deliver(args.target, args.text, {
         replyTo: args.reply_to,
         turnCtx,
-        // 只有模型显式调 send_message 的回复才由内核自动挂引用（锚已绑定当前 DSH 回合）
         autoQuote: true,
-        fromTool: true, // 标记"这是模型写给群里的话"：拆条等加工只认它
-      })
-      // 记的是**拆条前的整段正文**：拆条把这一条拆成几个气泡后，仍按整段判重
-      rememberSentText(turnCtx, textKey, r.messageId)
-      const out = { ok: true, target: r.target, message_id: r.messageId, mode: r.mode, redacted: r.hits }
+        fromTool: true,
+      }))
+      const out = r.duplicate
+        ? {
+          ok: r.status !== 'partial', duplicate: true, target: r.target, message_id: r.messageId,
+          ...(r.batchLocked ? { split: true, status: r.status, parts: r.parts.map(({ index, status, messageId }) => ({ index, status, message_id: messageId })) } : {}),
+          note: r.batchLocked
+            ? '本轮拆条正文已发送，本次没有再发；不要改写、补发或撤回后重发正文，下一轮用户消息才能继续回复。'
+            : '这些内容本轮已经发送成功，本次没有再发；不要换措辞或拆句重发。',
+        }
+        : { ok: r.status !== 'partial', target: r.target, message_id: r.messageId, mode: r.mode, redacted: r.hits }
+      if (!r.duplicate && r.split) {
+        out.split = true
+        out.status = r.status
+        out.parts = r.parts.map(({ index, status, messageId }) => ({ index, status, message_id: messageId }))
+        out.note = r.status === 'sent'
+          ? '正文已由内核拆条全部发送；本轮后续文字发送已关闭，不要换措辞重发。'
+          : '正文部分已发送，未确认部分不自动重试；本轮后续文字发送已关闭，不要重发整段。'
+      }
       // 表情包：正文发完后顺手带一张（插件通过 bot.shared.stickerSend 注册；没装/没开就如实说）
       const wantSticker = String(args.sticker ?? '').trim()
       if (wantSticker) {
-        // 本轮正文若被拆条，后几条是定时发的：等尾巴发完再发表情，避免表情固定卡在第一、二条中间。
-        if (turnCtx?.splitTail) {
-          await Promise.race([
-            Promise.resolve(turnCtx.splitTail).catch(() => {}),
-            new Promise((resolve) => setTimeout(resolve, 12000)),
-          ])
-        }
+        // deliver 已等待本次整批正文结束，表情不会插在尾条前。
         const sendSticker = kernel.shared?.stickerSend
         if (typeof sendSticker !== 'function') out.sticker = { ok: false, reason: '表情包插件未启用（sticker 参数被忽略）' }
         else {
           try { out.sticker = await sendSticker({ target: r.target, query: wantSticker, turnCtx }) }
           catch (e) { out.sticker = { ok: false, reason: e.message } }
         }
-      } else if (turnCtx?.stickerOffer && !(Number(turnCtx.stickersSent) > 0) && !(Number(turnCtx.stickerNudged) >= 2)) {
-        // 本轮掷骰命中过「可以发一张」但还没发 → 在工具返回里轻推一次（模型一定会读到工具结果）
-        turnCtx.stickerNudged = (Number(turnCtx.stickerNudged) || 0) + 1
-        const tag = String(turnCtx.stickerOffer.tag || '').trim()
-        out.stickerNote = tag
-          ? `本轮本来提醒过表情包还没发：下一条 send_message 加 sticker:"${tag}" 就能带一张（不发也行）`
-          : '本轮本来提醒过表情包还没发：下一条 send_message 加 sticker:"随便挑" 就能带一张（不发也行）'
       }
       return out
     },
@@ -715,9 +723,18 @@ export async function apply(ctx, bundleConfig = {}) {
     parameters: {
       message_id: { type: 'integer', required: true, description: '要撤回的消息 ID' },
     },
-    async execute(args = {}) {
+    async execute(args = {}, exec = null) {
+      const turnCtx = resolveToolTurn(exec)
+      const sessionId = String(exec?.agent?.session?.id || '')
+      const chatKey = sessionId ? dsh.findChatKeyBySession(sessionId) : null
+      if (!chatKey) throw new Error('当前会话没有映射到 QQ 线，不能撤回消息')
+      pruneOutboundMessageOwners()
+      const owner = outboundMessageOwners.get(String(args.message_id))
+      if (owner?.chatKey !== chatKey) throw new Error('只能撤回当前 QQ 会话中本机器人发出的消息')
       const r = await onebot.recall(args.message_id)
       if (!r?.ok) throw new Error(r?.msg || '撤回失败')
+      outboundMessageOwners.delete(String(args.message_id))
+      sendDedupe.forget(turnCtx, args.message_id)
       return { ok: true, message_id: Number(args.message_id) }
     },
   })
@@ -807,6 +824,7 @@ export async function apply(ctx, bundleConfig = {}) {
       log.info(`插件 ${id}: 已禁用（配置 plugins.${id} = false）`)
       continue
     }
+    const toolRegistrations = []
     try {
       const rawCfg = entry.cfg
       const bot = Object.create(botProto)
@@ -814,10 +832,22 @@ export async function apply(ctx, bundleConfig = {}) {
       bot.cfg = rawCfg
       bot.log = logFor(id)
       bot.__order = Number(entry.plugin.order) || 100
+      bot.registerTool = (toolName, def) => {
+        const name = String(toolName)
+        const previous = kernel.toolDefs.get(name)
+        const registered = { ...def, pluginId: id }
+        kernel.toolDefs.set(name, registered)
+        toolRegistrations.push({ name, previous, registered })
+      }
       entry.plugin.setup(bot, { credentials: runtime.credentials })
       kernel.plugins.push({ id, plugin: entry.plugin, cfg: rawCfg })
       log.info(`插件 ${id}: 已加载 (enabled=${rawCfg.enabled !== false})`)
     } catch (e) {
+      for (const { name, previous, registered } of toolRegistrations.reverse()) {
+        if (kernel.toolDefs.get(name) !== registered) continue
+        if (previous) kernel.toolDefs.set(name, previous)
+        else kernel.toolDefs.delete(name)
+      }
       entry.lastError = e
       kernel.pluginErrors.set(id, e)
       log.error(`插件 ${id} 加载失败（内核继续运行）: ${e.stack || e.message}`)
@@ -1119,27 +1149,32 @@ export async function apply(ctx, bundleConfig = {}) {
           async execute(args, exec) {
             if (disposed) throw new Error('QQ 插件已卸载，不能执行工具')
             const sessionId = String(exec?.agent?.session?.id || '')
-            if (sessionId && !kernel.maintSessionIds.has(sessionId) && !dsh.findChatKeyBySession(sessionId)) {
+            const isMaint = kernel.maintSessionIds.has(sessionId)
+            const mappedChatKey = sessionId ? dsh.findChatKeyBySession(sessionId) : null
+            if (!isMaint && !mappedChatKey) {
               throw new Error('此会话不属于当前 QQ 插件，不能执行 QQ 工具')
             }
             // 工具守卫（两道）：
             // ① 后台任务会话（群记忆积累等）只允许 memory_append（提交群记忆要点），其它工具一律拒；
             // ② memory_append 反过来只允许后台任务会话调，普通 QQ 会话调不到（不让它顺手改记忆）。
-            const isMaint = kernel.maintSessionIds.has(String(exec?.agent?.session?.id || ''))
             if (isMaint && !MAINT_ALLOWED_TOOLS.has(toolName)) {
               throw new Error(`后台任务只允许调用 ${[...MAINT_ALLOWED_TOOLS].join('/')}（提交群记忆要点），不要调用其它工具`)
             }
             if (!isMaint && MAINT_ALLOWED_TOOLS.has(toolName)) {
               throw new Error('这个工具只能由后台任务调用（普通会话不需要）')
             }
-            const turnCtx = resolveToolTurn(exec, args?.target)
-            // 会话认出来了就以"本轮会话"为准：模型把 target 写错（或从旧上文抄来）时别发错群。
+            // 普通会话的 target 只能指向其映射会话；当前没有 active turn 也不能借模型参数跨线。
+            // 先归一 target，再解析回合上下文，避免错误 target 命中另一条线的 activeTurns。
             let callArgs = args
-            if (turnCtx?.chatKey && args && typeof args === 'object' && typeof args.target === 'string'
-              && args.target !== turnCtx.chatKey) {
-              log.warn(`[工具] ${toolName} 的 target=${args.target} 与本次会话 ${turnCtx.chatKey} 不一致 → 按会话纠正`)
-              callArgs = { ...args, target: turnCtx.chatKey }
+            if (!isMaint) {
+              if (typeof args?.target === 'string' && args.target !== mappedChatKey) {
+                log.warn(`[工具] ${toolName} 的 target=${args.target} 与会话 ${mappedChatKey} 不一致 → 按会话纠正`)
+                callArgs = { ...args, target: mappedChatKey }
+              }
             }
+            // 没有 target 的工具也必须按当前映射线校验 ALS，不能继承另一条线的旧上下文。
+            const turnTarget = !isMaint ? mappedChatKey : callArgs?.target
+            const turnCtx = resolveToolTurn(exec, turnTarget)
             return turnStore.run(turnCtx, () => def.execute(callArgs, exec))
           },
         }))
@@ -1268,6 +1303,9 @@ export async function apply(ctx, bundleConfig = {}) {
     try {
       await loadEventImages(ev)
       if (disposed) return
+      // 当前回合图像只信 loadEventImages 已落盘的 incoming 快照；不把整个系统临时目录放进生图白名单。
+      turnCtx.imagePaths = [...new Set((ev.imagePaths || []).filter((file) => typeof file === 'string' && file.trim())
+        .map((file) => { try { return fs.realpathSync(file) } catch { return '' } }).filter(Boolean))]
       sessionId = await dsh.ensureSession(ev.chatKey, ev.sender?.name || '')
       const makePrompt = (sid) => buildPromptText(ev, {
         greeted: greetedSessions.has(sid),
@@ -1528,7 +1566,8 @@ export async function apply(ctx, bundleConfig = {}) {
       replyMaxLength: runtime.outbound?.replyMaxLength ?? 3000,
     })
     replaceInPlace(archiveCfg, runtime.archive || {})
-    onebot.applyConfig?.(runtime.onebot)
+    const nextImagegenCfg = discovered.find((d) => d.id === 'imagegen')?.cfg
+    onebot.applyConfig?.({ ...runtime.onebot, ...avatarConfigOf(nextImagegenCfg) })
     // 工作区路径/名称可能被改过：按新值创建或复用（幂等），再让驱动绑到它
     const wsInfo = await ensureQqWorkspace({ quiet: true })
     await dsh.applyConfig?.({

@@ -236,6 +236,25 @@ export async function bootKernel(opts = {}) {
   const kernel = ctx.get('qqBot')?.kernel
   if (!kernel) throw new Error('apply() 后 qqBot 服务为空（内核装配失败）')
   const sent = stubNapcat(kernel)
+  // 注册工具的直接调用在历史测试里没有 DSH exec；补一个真实映射的夹具身份，
+  // 让测试覆盖工具本身，而不是每个旧用例都重复拼 `{ agent: { session: ... } }`。
+  // 显式传入 exec（包括 `{}`）原样保留，隔离测试仍能验证缺失/非法身份会被拒。
+  for (const registered of ctx._registeredTools.values()) {
+    if (!registered || typeof registered.execute !== 'function') continue
+    const originalExecute = registered.execute
+    registered.execute = async (args, exec) => {
+      if (exec === undefined) {
+        const target = typeof args?.target === 'string' && /^(group|private):\d{1,12}$/.test(args.target)
+          ? args.target
+          : `group:${GROUP_ID}`
+        // 只登记夹具映射，不创建真实 DSH 会话，避免工具单测写入 sessions.json。
+        const sessionId = kernel.dsh.sessions.get(target) || `fixture-tool-${target}`
+        if (!kernel.dsh.sessions.has(target)) kernel.dsh.sessions.set(target, sessionId)
+        exec = { agent: { session: { id: sessionId } } }
+      }
+      return originalExecute(args, exec)
+    }
+  }
   const dispose = () => {
     for (const fn of [...ctx._effects].reverse()) {
       try {

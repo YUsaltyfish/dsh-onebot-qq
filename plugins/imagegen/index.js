@@ -4,8 +4,9 @@
  * 生图协议（`credentials.gptImage.protocol`；环境变量 `QQ_IMAGEGEN_PROTOCOL` 优先）：
  *   · `openai-images`（默认）：`POST {base}/images/generations`（JSON 文生图）+
  *     `POST {base}/images/edits`（multipart 图生图；重复 `image` 字段 = 多张参考，顺序即传入顺序）。
+ *     质量/尺寸字段在档位开启时随请求传递；中转站可能不支持或忽略，实际像素从结果图读取。
  *   · `openai-chat`：`POST {base}/chat/completions`（JSON，messages 里放文本 + 参考图 data URL）。
- *     适合只提供 chat 出图能力的中转站；响应尽量宽容地解析 URL / base64 / markdown 图 / data URI。
+ *     兼容只提供 chat 出图能力的服务；优先使用通用 `openai-images`。
  *   同步站 / 异步任务站**自动兼容**，不用另选协议：响应里直接给图就下载；只给 `task_id` 就轮询
  *   `GET {base}/tasks/{id}`（`status=completed` 后取 `result.images[0].url`，超时沿用 `timeoutMs`）。
  *
@@ -15,29 +16,43 @@
  * 没配置时工具报"未配置生图凭据"的友好错误，不抛底层 401。
  *
  * 平台边界：生图快照写 `resolveTmpDir('imagegen')`（系统临时目录下专用子目录，Windows 可用）；
- * 参考图白名单用 `isInsidePath()`（Windows 反斜杠/大小写正确）；发送媒体用 `cqImage()`。
+ * 参考图白名单用 `isInsidePath()`（Windows 反斜杠/大小写正确）；当前回合入站图只按精确临时文件登记例外；发送媒体用 `cqImage()`。
  *
  * 四条实测纪律（都对应踩过的坑，改代码前先读）：
- *   ① **冷却被挡 = 不生成、不排队**：冷却内再调直接返回 `{blocked:true,retryAfterMs,suggestedText}`，
- *      本插件**不代答**，由模型自己回一句后结束本轮。
+ *   ① **冷却被挡 = 不生成、不排队**：冷却内再调直接返回 `{blocked:true,retryAfterMs,suggestedText}`；
+ *      聊天工具由模型自己回一句，`/draw` 命令自行回一句后结束。
  *   ② **失败 = 到此为止**：工具侧**不重试、不改写提示词再调一次**；失败时本插件自己发一句
- *      `imageFail` 句池话术（零 token），并在抛回模型的错误里写明"已代答、别补话、别重试"
- *      —— 一次失败只对应一条消息（旧实现里模型自发改写重试导致用户先看到"画不过来"）。
+ *      `imageFail` 句池话术（零 token），外层命令不重复补话。
  *   ③ **冷却计的是触发次数（含失败）**：从触发那一刻起算，防上游抖动时反复打、反复花钱。
- *   ④ **「在画了」只在真调工具时发（execute 里）**：绝不按用户文本关键词提前应声。
+ *   ④ **「在画了」只在真正开始执行时发**：聊天工具和 `/draw` 都先发确认消息。
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { detectImageMediaType, imagePixelSize, pickImageSizeByRatio } from '../../kernel/format.js'
-import { isInsidePath, resolveTmpDir } from '../../platform/paths.js'
+import { detectImageMediaType, imagePixelSize, sanitizeSensitive } from '../../kernel/format.js'
+import { loadSharp } from '../../platform/sharp.js'
+import { DEFAULT_AVATAR_SUBDIR, isInsidePath, normForCompare, resolveTmpDir } from '../../platform/paths.js'
 import { cqImage } from '../../platform/cq-file.js'
-import { atomicWriteFileSync } from '../../platform/atomic.js'
 
 // 句池取不到时的兜底话（不带角色口吻，换人设也不会穿帮）
 const FALLBACK_ACK = '在画了，稍等'
 const FALLBACK_BUSY = '画不过来，等会儿再叫'
 const FALLBACK_FAIL = '画失败了…等会儿再试'
+const FAIL_DETAIL_LIMIT = 100
+
+/** 错误细节只带给当前请求者；先过滤敏感字段，再按 100 个码点截断。 */
+function failReplyText(line, reason, secrets = []) {
+  let safe = String(reason || '').replace(/[\r\n]+/g, ' ').trim()
+  safe = safe.replace(/https?:\/\/[^\s/@:]+:[^\s/@]+@/gi, 'https://[已隐去]@')
+    .replace(/([?&](?:api[_-]?key|access[_-]?token|token|password|passwd|secret|authorization)=)[^&#\s]*/gi, '$1[已隐去]')
+  for (const secret of secrets) {
+    const value = String(secret || '')
+    if (value) safe = safe.replaceAll(value, '[已隐去]')
+  }
+  safe = sanitizeSensitive(safe).text
+  const detail = [...safe].slice(0, FAIL_DETAIL_LIMIT).join('')
+  return detail ? `${line}（报错：${detail}）` : line
+}
 
 const IMG_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }
 
@@ -307,7 +322,7 @@ async function materializeImage(found, timeoutMs, tmp, label) {
  * 为什么需要：部分中转站只暴露 chat/completions 出图（models 里给的是 image 模型但走 chat 接口）。
  * 失败一律抛 `生图(openai-chat协议)失败：…`（调用方统一代答 + 禁止重试）。
  */
-async function chatGenerate({ prompt, refs, extras = {}, timeoutMs, creds, tmp }) {
+async function chatGenerate({ prompt, refs, size, extras = {}, timeoutMs, creds, tmp }) {
   const protocol = 'openai-chat'
   const base = String(creds.baseUrl || '').replace(/\/+$/, '')
   if (!base) throw new Error('未配置生图凭据：请设置环境变量 QQ_IMAGEGEN_BASE_URL / QQ_IMAGEGEN_API_KEY，或在实例配置 credentials.gptImage 里填')
@@ -317,7 +332,7 @@ async function chatGenerate({ prompt, refs, extras = {}, timeoutMs, creds, tmp }
     const mediaType = detectImageMediaType(buf)
     content.push({ type: 'image_url', image_url: { url: `data:${mediaType};base64,${buf.toString('base64')}` } })
   }
-  const body = { model: creds.model, stream: false, messages: [{ role: 'user', content }], ...extras }
+  const body = { model: creds.model, stream: false, messages: [{ role: 'user', content }], ...(size ? { size } : {}), ...extras }
   const what = refs.length ? `图生图(${refs.length}张参考)` : '生图'
   let res
   try {
@@ -346,32 +361,48 @@ async function chatGenerate({ prompt, refs, extras = {}, timeoutMs, creds, tmp }
   return materializeImage(found, timeoutMs, tmp, `生图(${protocol}协议)`)
 }
 
+/** Validate image bytes without the MIME detector's non-image fallback. */
+async function assertImageFile(file) {
+  const buf = fs.readFileSync(file)
+  const mediaType = detectImageMediaType(buf)
+  const hasSignature = mediaType === 'image/png'
+    ? buf.length >= 24 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    : mediaType === 'image/jpeg'
+      ? buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
+      : mediaType === 'image/webp'
+        ? buf.length >= 12 && buf.subarray(0, 4).toString('latin1') === 'RIFF' && buf.subarray(8, 12).toString('latin1') === 'WEBP'
+        : mediaType === 'image/gif' && buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')
+  if (!hasSignature) throw new Error(`参考图不是支持的图片文件: ${file}`)
+  const sharp = loadSharp()
+  if (sharp) {
+    try {
+      const meta = await sharp(buf, { limitInputPixels: false }).metadata()
+      if (!['png', 'jpeg', 'webp', 'gif'].includes(String(meta.format || '').toLowerCase())) throw new Error('unsupported format')
+    } catch {
+      throw new Error(`参考图不是有效的图片文件: ${file}`)
+    }
+  }
+}
+
 /**
- * 参考图 / 头像白名单：只允许真实文件，且落在这些根目录下（realpath 解析，软链穿不出去）。
- * 为什么必须有：图生图会把文件内容发给第三方中转，不能让人拿任意本地文件（配置/凭据）外流。
- * 根目录 = 配置的参考图/头像目录 + 数据目录 + 平台临时根（内核注入），不写死任何机器路径。
+ * 参考图 / 头像白名单：只允许真实图片文件，且落在已发现的图片范围内（realpath 解析，软链穿不出去）。
+ * 图生图会把文件发给第三方中转；允许角色参考图、头像、QQ 工作区、上传文件、专用 imagegen 临时目录及当前回合明确收到的图片快照。
  */
-function resolveAllowedImage(file, cfg, bot) {
+export function resolveAllowedImage(file, searchDirs, { dataDir, imagegenTmpDir, turnImagePaths = [] } = {}) {
   const raw = String(file ?? '').trim()
-  const dataDir = bot?.core?.dataDir ? String(bot.core.dataDir) : ''
-  // 相对路径依次试：参考图目录（最常用）→ 数据目录（list_images 给的相对路径/工作区/上传目录）→ 头像目录
+  const roots = [...new Set([...searchDirs, imagegenTmpDir].filter(Boolean).map((dir) => path.resolve(dir)))]
+  // 仍接受相对数据目录的旧路径，但它必须落在许可的图片目录内。
   const candidates = path.isAbsolute(raw)
     ? [raw]
-    : [
-      path.join(cfg.refDir, raw),
-      ...(dataDir ? [path.join(dataDir, raw)] : []),
-      ...(cfg.avatarDir ? [path.join(cfg.avatarDir, raw)] : []),
-    ]
-  const p = candidates.find((c) => { try { return fs.existsSync(c) } catch { return false } })
+    : [...searchDirs, dataDir].filter(Boolean).map((dir) => path.resolve(dir, raw))
+  const p = candidates.find((c) => fs.existsSync(c))
   if (!p) throw new Error(`图片文件不存在: ${raw}`)
   const real = fs.realpathSync(p)
-  const roots = [...new Set([
-    cfg.refDir,
-    cfg.avatarDir,
-    bot?.core?.dataDir,
-    bot?.core?.tmp?.root,
-  ].filter(Boolean).map((r) => path.resolve(String(r))))]
-  if (!roots.some((root) => isInsidePath(root, real))) {
+  const isTurnImage = (Array.isArray(turnImagePaths) ? turnImagePaths : []).some((allowed) => {
+    try { return normForCompare(fs.realpathSync(path.resolve(String(allowed)))) === normForCompare(real) }
+    catch { return false }
+  })
+  if (!isTurnImage && !roots.some((root) => isInsidePath(root, real))) {
     throw new Error(`图片路径必须在白名单目录下（当前白名单：${roots.join(' / ')}）: ${file}`)
   }
   if (!fs.statSync(real).isFile()) throw new Error(`不是文件: ${file}`)
@@ -388,7 +419,10 @@ async function gptGenerate(opts) {
   return imagesGenerate(opts)
 }
 
-/** openai-images 协议：文生图 JSON，图生图 multipart（重复 `image` 字段 = 多张参考，顺序即传入顺序） */
+/**
+ * openai-images 协议：文生图 JSON，图生图 multipart（重复 `image` 字段 = 多张参考，顺序即传入顺序）。
+ * 图生图未显式指定尺寸时不传 size（沿用参考图比例）。
+ */
 async function imagesGenerate({ prompt, refs, size, extras = {}, timeoutMs, creds, tmp, log }) {
   const base = String(creds.baseUrl || '').replace(/\/+$/, '')
   if (!base) throw new Error('未配置生图凭据：请设置环境变量 QQ_IMAGEGEN_BASE_URL / QQ_IMAGEGEN_API_KEY，或在实例配置 credentials.gptImage 里填')
@@ -405,7 +439,8 @@ async function imagesGenerate({ prompt, refs, size, extras = {}, timeoutMs, cred
   form.append('model', creds.model)
   form.append('prompt', prompt)
   form.append('n', '1')
-  appendFormFields(form, { ...extras, ...(size ? { size } : {}) })
+  // 仅在显式指定尺寸或 extraBody 配置时带 size；未指定时让上游沿用参考图比例。
+  appendFormFields(form, extras)
   refs.forEach((real, i) => {
     const buf = fs.readFileSync(real)
     const mediaType = detectImageMediaType(buf)
@@ -414,6 +449,7 @@ async function imagesGenerate({ prompt, refs, size, extras = {}, timeoutMs, cred
   const what = refs.length > 1 ? `图生图(${refs.length}张参考)` : '图生图'
   // ⚠️ edits 只吃 multipart，不要给它加 content-type（浏览器/Node 会自己带 boundary）
   const res = await fetchWithTimeout(`${base}/images/edits`, { method: 'POST', headers, body: form }, timeoutMs, what)
+  if (!res.ok) await throwImagegenError(res)
   return imagegenResult(res, { what, timeoutMs, tmp, base, apiKey: creds.apiKey, log })
 }
 
@@ -475,18 +511,18 @@ export default {
     },
     enabled: { type: 'bool', default: true, group: '生图', label: '生图', hint: '开：群里叫它画图时调用生图模型出图并发出来；关：完全不出图。' },
     cooldownMs: { type: 'int', unit: '秒', scale: 1000, default: 60, group: '生图', label: '全局冷却', hint: '普通用户两次生图之间至少隔多久（所有群共用）；主人发起的生图免冷却，但仍不能同时生成多张。' },
-    ackCooldownMs: { type: 'int', unit: '秒', scale: 1000, default: 30, group: '生图', label: '「在画了」冷却', hint: '同一会话几秒内只说一次「在画了」，避免每张图都刷这句。' },
+    ackCooldownMs: { type: 'int', unit: '秒', scale: 1000, default: 30, group: '生图', label: '「在画了」冷却', hint: '普通生图工具同一会话几秒内只说一次；/draw 每次实际开始生图时都会提示。' },
     timeoutMs: { type: 'int', unit: '秒', scale: 1000, default: 240, group: '生图', label: '生图超时', hint: '单次生图最多等多久；超时就放弃并回一句失败说明。' },
     qualitySizeTiers: {
-      type: 'bool', default: false, group: '生图', label: '质量/尺寸档位（quality / size）',
-      hint: '打开：工具可指定 quality（low / medium / high）与 resolution（1k / 2k）+ aspect_ratio，插件换算成 quality / size 发给上游。\n'
-        + '关闭（默认）：不向上游发送 quality 与 size，由上游按自己的默认出图；工具参数与换算代码保留，传了也不生效。\n'
-        + '换回支持质量/尺寸档位的上游再打开。',
+      type: 'bool', default: false, group: '生图', label: '画质档位（quality）',
+      hint: '打开后工具可指定 quality（low / medium / high）；关闭时忽略 quality。\n'
+        + '只有明确指定 size、比例或分辨率时才传 size；未指定时不传，由上游决定。文生图和图生图遵循同一规则；图生图未指定时自然沿用参考图比例。\n'
+        + '2K 将 1K 宽高各翻倍；4K 按长边 3840 换算（16:9 → 3840x2160），出图更慢。尺寸参数的支持和遵循情况取决于中转站，完成后会回报图片实际像素尺寸。',
     },
     extraBody: {
       type: 'text', group: '生图', label: '额外请求字段（JSON）', default: '',
       hint: '不同平台/中转站的请求字段不一样，这里可以自己补。写一个 JSON 对象，留空 = 不加任何额外字段。\n'
-        + '· 文生图：并进 JSON 请求体（可覆盖 model/prompt/size/n 等）；\n'
+        + '· 文生图：并进 JSON 请求体（可覆盖 model/prompt/n/size；工具未明确尺寸时不添加 size）；\n'
         + '· 图生图：逐项追加为 multipart 字段（布尔/数字会转成字符串，数组 = 重复同名字段）；\n'
         + '· openai-chat 协议：并进 /chat/completions 的 JSON 顶层。\n'
         + '示例：关掉服务端水印（sensenova／商汤默认开）→ {"watermark": false}；\n'
@@ -495,7 +531,7 @@ export default {
     },
     refDir: { type: 'str', default: 'qq-refs', group: '生图', label: '角色参考图目录', hint: '角色参考图放这个目录（图生图用）；留空 = <数据目录>/qq-refs。' },
     avatarDir: {
-      type: 'str', default: 'qq_avatars', group: '头像', label: '头像缓存目录',
+      type: 'str', default: DEFAULT_AVATAR_SUBDIR, group: '头像', label: '头像缓存目录',
       hint: '取群成员头像后的本地缓存目录（相对路径按数据目录解析；留空 = <数据目录>/qq_avatars）。缓存文件按 QQ 号命名，可随时手动删；磁盘紧张就换目录。',
     },
     avatarCacheHours: {
@@ -511,7 +547,7 @@ export default {
     // 优先级：bot.credentials（实例配置 live getter，热重载后指向新值）→ setup 第二参注入（兼容旧装配）→ 环境变量。
     const credsNow = () => resolveCreds(bot.credentials || opts.credentials || null)
     const refDirNow = () => String(cfg.refDir || '').trim() || path.join(String(bot.core?.dataDir || '.'), 'qq-refs')
-    const avatarDirNow = () => String(cfg.avatarDir || '').trim() || path.join(String(bot.core?.dataDir || '.'), 'qq_avatars')
+    const avatarDirNow = () => String(cfg.avatarDir || '').trim() || path.join(String(bot.core?.dataDir || '.'), DEFAULT_AVATAR_SUBDIR)
 
     // 全局冷却：跨群 / 跨私聊 / 网页本地共用一个池子（旧 imageGenAt 的 'global' 键）
     let lastGenAt = 0
@@ -530,7 +566,8 @@ export default {
     const timeoutMs = () => toMs(cfg.timeoutMs, 240000)
     // 额外请求字段：每次现读（控制台改完下一张就生效）；非法 JSON 由 parseExtraBody 抛清晰错误
     const extrasNow = () => parseExtraBody(cfg.extraBody)
-    // 质量/尺寸档位总闸：关闭（默认）时既不向上游发 quality 也不发 size；参数与换算代码保留，换回支持档位的上游再打开
+    // 质量/尺寸档位总闸：关闭时忽略工具的 quality/size 档位参数；打开后按协议尽力发送给上游。
+    // 具体中转站可能忽略/改写字段，实际尺寸始终从返回图片读取，不承诺上游严格遵循。
     const tiersOn = () => cfg.qualitySizeTiers === true
     const inCooldown = () => lastGenAt > 0 && Date.now() - lastGenAt < cdMs()
 
@@ -550,10 +587,10 @@ export default {
      * ⚠️ 只在 execute() 真调生图时调用：**不看用户文本** ——
      *    否则群里聊到「改图/生图」就被误应一声（线上事故，见文件头④）。
      */
-    async function maybeAck(target) {
+    async function maybeAck(target, { force = false } = {}) {
       if (!/^(group|private):\d{1,12}$/.test(String(target || ''))) return
       const last = ackAt.get(target) || 0
-      if (Date.now() - last < ackCdMs()) return
+      if (!force && Date.now() - last < ackCdMs()) return
       ackAt.set(target, Date.now())
       const line = pick('imagegenAck', 'imageAck') || FALLBACK_ACK
       try {
@@ -564,31 +601,52 @@ export default {
     }
 
     /**
-     * 尺寸：显式 size > 按**第一张参考图**比例自动选 1K 档 > 方图 1024x1024。
-     * 为什么不交给上游 auto：实测不传 size / 传 auto 会给 2048 级（超出"一般不大于 1K"的约定）。
+     * 只有用户明确给出 size、比例或分辨率时才计算 size；没有明确要求就不传，交给上游默认。
+     * 显式指定比例时保留精确画幅，不把 16:9、4:3、21:9 粗略压成 3:2 或 1:1。
      */
+    const TIER_LONG_EDGE = { '1k': 1536, '2k': 3072, '4k': 3840 }
+    const round16 = (n) => Math.max(16, Math.round(n / 16) * 16)
+    /** 参考图真实比例 → 长边放到该档位，两边取 16 的倍数 */
+    function sizeFromRef(buf, tier) {
+      const px = imagePixelSize(buf)
+      if (!px?.w || !px?.h) return null
+      const scale = (TIER_LONG_EDGE[tier] || 1536) / Math.max(px.w, px.h)
+      return `${round16(px.w * scale)}x${round16(px.h * scale)}`
+    }
     function chooseSize(explicit, refs, resolution, aspectRatio) {
       const tier = String(resolution || '1k').trim().toLowerCase()
-      if (!['1k', '2k'].includes(tier)) throw new Error('resolution 只支持 1k / 2k')
+      if (!['1k', '2k', '4k'].includes(tier)) throw new Error('resolution 只支持 1k / 2k / 4k')
       const ratio = String(aspectRatio || '').trim().replaceAll('：', ':')
       const presets = {
         '1:1': [1024, 1024], '16:9': [1536, 864], '9:16': [864, 1536],
         '3:4': [864, 1152], '4:3': [1152, 864], '21:9': [1568, 672],
       }
+      // 4K 按长边 3840 定死：不沿用 1K 翻倍（16:9 会到 6144x3456），避免出图过慢或被中转站拒。
+      const presets4k = {
+        '1:1': [3840, 3840], '16:9': [3840, 2160], '9:16': [2160, 3840],
+        '3:4': [2880, 3840], '4:3': [3840, 2880], '21:9': [3840, 1648],
+      }
       if (ratio && !presets[ratio]) throw new Error('aspect_ratio 只支持 16:9 / 9:16 / 3:4 / 4:3 / 1:1 / 21:9')
       const s = String(explicit || '').trim()
       if (s && (resolution || ratio)) throw new Error('size 与 resolution/aspect_ratio 不能同时指定')
-      if (ratio) return presets[ratio].map((n) => n * (tier === '2k' ? 2 : 1)).join('x')
-      if (tier === '2k') return chooseSize('', refs).split('x').map((n) => Number(n) * 2).join('x')
       if (s) {
         if (!/^\d{2,4}x\d{2,4}$/.test(s)) throw new Error(`size 需形如 1024x1024，收到: "${s}"`)
         return s
       }
+      if (ratio) {
+        if (tier === '4k') return presets4k[ratio].join('x')
+        return presets[ratio].map((n) => n * (tier === '2k' ? 2 : 1)).join('x')
+      }
       if (refs.length) {
-        try { return pickImageSizeByRatio(fs.readFileSync(refs[0])) } catch (e) {
-          log.warn(`按参考图选尺寸失败(退回 1024x1024): ${e.message}`)
+        try {
+          const fromRef = sizeFromRef(fs.readFileSync(refs[0]), tier)
+          if (fromRef) return fromRef
+        } catch (e) {
+          log.warn(`按参考图选尺寸失败(退回方图): ${e.message}`)
         }
       }
+      if (tier === '4k') return '3840x3840'
+      if (tier === '2k') return '2048x2048'
       return '1024x1024'
     }
 
@@ -673,9 +731,12 @@ export default {
         })
         const scanned = { n: 0 }
         const items = []
+        let truncated = false
         for (const r of roots) {
-          if (items.length >= limit) break
-          for (const it of scanImages(r.dir, { limit: limit - items.length, scanned })) {
+          const remaining = limit - items.length
+          const found = scanImages(r.dir, { limit: remaining + 1, scanned })
+          if (found.length > remaining) truncated = true
+          for (const it of found.slice(0, remaining)) {
             let px = null
             try {
               if (it.bytes <= 8 * 1024 * 1024) {
@@ -686,8 +747,8 @@ export default {
             } catch { /* 读不到就不给尺寸，不影响列清单 */ }
             items.push({ ...it, where: r.key, label: r.label, size: px })
           }
+          if (truncated) break
         }
-        const truncated = items.length >= limit
         log.info(`[图片] list_images ${where || 'all'}${args.dir ? `/${args.dir}` : ''} → ${items.length} 张${truncated ? '（已截断）' : ''}`)
         return {
           ok: true,
@@ -699,31 +760,34 @@ export default {
       },
     })
 
-    bot.registerTool('generate_image', {
+    const imageTool = {
       description:
-        '按提示词生成或修改图片。不传 image = 文生图；传了 image = 图生图/改图，以那张图为参考，'
-        + 'image 可给多张（数组，按顺序 = 图1、图2）。传了 target 就生成后直接发到该 QQ 会话。'
-        + '⚠️ 质量/尺寸档位（quality / resolution / aspect_ratio / size）目前默认关闭：**不要传**，传了也不生效、不会上送，由上游自己决定画质与尺寸（控制台可打开）。'
-        + '⚠️ 画图有全局冷却：冷却中被挡会返回 {blocked:true,retryAfterMs,suggestedText} —— 此时**必须自己**用 '
-        + 'mcp__qq__send_message 回一句（口吻照 suggestedText），然后结束本轮，**不要再调、不要重试**。'
-        + '生成失败时本插件已代答，**不要重试、不要改写提示词再调一次**。',
+        '按需生成或修改图片：不传 image = 文生图；传 image = 以参考图改图，多图按数组顺序。传 target 会将结果发到该会话。'
+        + '没有明确尺寸或比例时不传 size，由上游决定；明确要求画幅、分辨率或像素尺寸时按要求传 size。手机壁纸按 9:16，桌面壁纸按 16:9。改图未指定尺寸时沿用参考图比例。'
+        + '画质档位开关只控制 quality；上游可能忽略尺寸，结果的 actualSize 是实际像素。'
+        + '冷却拦截会返回 suggestedText：发送建议内容并结束本轮。工具错误若注明失败已代答，不补发、不重试。',
       parameters: {
-        prompt: { type: 'string', required: true, description: '画面描述（提示词），越具体越好。' },
+        prompt: { type: 'string', required: true, description: '画面描述。用户已给出明确提示词时保留原文；自行拟写时忠实表达需求。' },
         image: {
-          description: '图生图的参考图：本地图片绝对路径，或**文件名**（如 `大肥鱼_三视图.jpg`；插件会到参考图目录/数据目录里找）。'
-            + '不知道有哪些图可用时**先调 `list_images`** 查（QQ 线没有文件工具，看不到目录）。'
+          description: '图生图参考图：本地图片绝对路径，或文件名（如 `大肥鱼_三视图.jpg`）；只接受角色参考图、头像、QQ 工作区、入站文件或 imagegen 临时目录中的图片。'
+            + '不知道有哪些图可用时先调 `list_images` 查（QQ 线没有文件工具，看不到目录）。'
             + '多张传字符串数组（按顺序 = 图1、图2）；不传就是文生图',
           oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
         },
         target: { type: 'string', description: '会话目标 group:123456 或 private:123456；传了就生成后直接发过去，不传只返回本地文件路径' },
         text: { type: 'string', description: '随图发送的一句说明文字，可选' },
-        size: { type: 'string', description: '兼容旧调用的像素尺寸（如 1024x1024）；仅「质量/尺寸档位」打开时生效（默认关闭，由上游决定）；不能和 resolution/aspect_ratio 同时传' },
-        resolution: { type: 'string', enum: ['1k', '2k'], description: '分辨率档位：1k（默认）或 2k；仅「质量/尺寸档位」打开时生效（默认关闭，由上游决定）；2k为相同比例1k尺寸的宽高各翻倍' },
-        aspect_ratio: { type: 'string', enum: ['16:9', '9:16', '3:4', '4:3', '1:1', '21:9'], description: '仅支持这六种比例；仅「质量/尺寸档位」打开时生效（默认关闭，由上游决定）' },
-        quality: { type: 'string', enum: ['low', 'medium', 'high'], description: '画质档位：low（默认，快、省）、medium、high；仅「质量/尺寸档位」打开时生效（默认关闭，由上游决定）' },
+        size: { type: 'string', description: '明确要求像素尺寸时传入（如 1024x1024）；不能和 resolution/aspect_ratio 同时传；未明确时不要传' },
+        resolution: { type: 'string', enum: ['1k', '2k', '4k'], description: '明确要求 1K/2K/4K 时传 1k / 2k / 4k；未明确时不要传' },
+        aspect_ratio: { type: 'string', enum: ['16:9', '9:16', '3:4', '4:3', '1:1', '21:9'], description: '明确指定画幅比例时传对应值；未明确时不要传' },
+        quality: { type: 'string', enum: ['low', 'medium', 'high'], description: '画质档位开关开启且用户明确要求画质时传；未指定时不传' },
       },
 
       async execute(args = {}) {
+        return executeImage(args)
+      },
+    }
+
+    async function executeImage(args = {}, { fromCommand = false, masterBypass = false } = {}) {
         if (!cfg.enabled) throw new Error('生图功能未启用 (imagegen.enabled=false)')
         const prompt = String(args.prompt ?? '').trim()
         if (!prompt) throw new Error('prompt 不能为空')
@@ -740,15 +804,22 @@ export default {
           return raw.split(/[\r\n,]+/)
         }
         const rawImgs = asRefList(args.image)
-        const refRoots = { ...cfg, refDir: refDirNow(), avatarDir: avatarDirNow() }
+        const turn = bot.currentTurn?.()
+        const refDirs = DEFAULT_SCOPES.map((scope) => IMG_SCOPES[scope].dir())
         const refLib = refNamesNow()
         const refs = []
         for (const item of rawImgs.map((x) => String(x || '').trim()).filter(Boolean)) {
           try {
-            refs.push(resolveAllowedImage(item, refRoots, bot))
+            const real = resolveAllowedImage(item, refDirs, {
+              dataDir: dataDirNow(),
+              imagegenTmpDir: bot.core?.tmp?.dir?.('imagegen'),
+              turnImagePaths: turn?.imagePaths,
+            })
+            await assertImageFile(real)
+            refs.push(real)
           } catch (e) {
-            // 不做代码侧匹配：把清单交回模型，让它自己挑（选错不占冷却：这一步在冷却之前）
-            if (path.isAbsolute(item)) throw e
+            // 路径不存在时把清单交回模型；内容无效时保留明确的图片错误。
+            if (path.isAbsolute(item) || !/图片文件不存在/.test(String(e?.message || ''))) throw e
             const known = refLib.length ? `参考图目录里有：${refLib.join('、')}` : '参考图目录是空的'
             throw new Error(`找不到图片「${item}」（${known}）`
               + '；先调 list_images 看有哪些图，再挑文件名传给 image')
@@ -761,31 +832,40 @@ export default {
         if (!creds.apiKey || !creds.baseUrl) {
           throw new Error('未配置生图凭据：请设置环境变量 QQ_IMAGEGEN_BASE_URL / QQ_IMAGEGEN_API_KEY，或在实例配置 credentials.gptImage 里填')
         }
-        // 质量/尺寸档位：默认关闭 —— 不发 quality/size，由上游按自己的默认出图（参数与换算代码保留）
         const tiers = tiersOn()
+        // 只有明确指定尺寸、比例或分辨率时才传 size；未指定时交给上游默认。
+        const sizeRequested = Boolean(args.size || args.resolution || args.aspect_ratio)
         let size
         let quality
+        if (sizeRequested) size = chooseSize(args.size, refs, args.resolution, args.aspect_ratio)
         if (tiers) {
-          size = chooseSize(args.size, refs, args.resolution, args.aspect_ratio)
-          quality = String(args.quality || 'low').trim().toLowerCase()
-          if (!['low', 'medium', 'high'].includes(quality)) throw new Error('quality 只支持 low / medium / high')
+          if (args.quality) {
+            quality = String(args.quality).trim().toLowerCase()
+            if (!['low', 'medium', 'high'].includes(quality)) throw new Error('quality 只支持 low / medium / high')
+          }
         }
-        // 其它额外字段照旧；档位打开时聊天指定的质量和尺寸优先，避免控制台旧字段覆盖用户选择。
-        const extras = tiers ? { ...extrasNow(), quality, size } : { ...extrasNow() }
+        // 其它额外字段照旧；明确尺寸由工具计算，未明确尺寸时交给上游默认。
+        const extras = {
+          ...extrasNow(),
+          ...(tiers && quality ? { quality } : {}),
+          ...(size ? { size } : {}),
+        }
+        // 未明确指定改图尺寸时，始终以参考图比例为准；不要让 extraBody.size 意外强制裁切。
+        if (refs.length && !sizeRequested) delete extras.size
 
         // ① 全局冷却：被挡的**不生成、不排队、不代答**，只把「被挡 + 还剩多久 + 一句参考话」交回模型
-        const turn = bot.currentTurn?.()
-        const masterBypass = turn?.isMaster === true
+        masterBypass = masterBypass || turn?.isMaster === true
         if (generating || (!masterBypass && inCooldown())) {
           const left = Math.max(0, cdMs() - (Date.now() - lastGenAt))
-          log.info(`[生图] ${generating ? '生成中' : `冷却中(还剩 ${Math.ceil(left / 1000)}s)`}: 本次不生成不入队, 交模型自己回 (${genTarget || '无 target'})`)
+          const suggestedText = pick('imagegenBusy', 'imageBusy') || FALLBACK_BUSY
+          log.info(`[生图] ${generating ? '生成中' : `冷却中(还剩 ${Math.ceil(left / 1000)}s)`}: 本次不生成不入队${fromCommand ? ', 命令直接回话' : ', 交模型自己回'} (${genTarget || '无 target'})`)
           return {
             ok: true,
             blocked: true,
             replied: false,
             cooldownMs: cdMs(),
             retryAfterMs: left,
-            suggestedText: pick('imagegenBusy', 'imageBusy') || FALLBACK_BUSY,
+            suggestedText,
             note: (generating ? '上一张图仍在生成：' : `画图冷却中（还剩约 ${Math.ceil(left / 1000)} 秒）：`) + '本次**没生成、没入队**，本插件**没有**替你回话。'
               + '请**自己**用 mcp__qq__send_message 回一句（口吻参考 suggestedText，一两句、别解释机制），然后结束本轮；'
               + '**不要**再调 generate_image，也不要重试。',
@@ -795,8 +875,7 @@ export default {
         lastGenAt = Date.now()
         generating = true
         try {
-        if (turn) turn.imagegenUsed += 1
-        if (canReply) await maybeAck(genTarget)
+        if (canReply) await maybeAck(genTarget, { force: fromCommand })
 
         const t0 = Date.now()
         let file
@@ -806,20 +885,26 @@ export default {
           })
         } catch (e) {
           log.error(`[生图] ${refs.length ? '图生图' : '生图'}失败 (${Date.now() - t0}ms, prompt=${prompt.slice(0, 60)}): ${e.message}`)
-          // ③ **失败就到此为止**：本插件自己如实说一句（零 token），并在错误里写明"已代答、别补话、别重试"。
+          // ③ **失败就到此为止**：本插件自己如实说一句（零 token），错误同时保留失败细节与禁止重试提示。
           //    ⚠️ 这里**没有、也不要加**任何重试逻辑 —— 重试是模型自发行为，靠错误文案三处一起掐。
           if (canReply) {
             const failLine = pick('imagegenFail', 'imageFail') || FALLBACK_FAIL
-            bot.deliver(genTarget, failLine).catch((err) => log.warn(`生图失败应答发送失败 (${genTarget}): ${err.message}`))
+            const userReason = /生图\([^)]*协议\)失败：/.test(String(e.message || ''))
+              ? String(e.message).replace(/^生图\([^)]*协议\)失败：/, '')
+              : String(e.message || '')
+            await bot.deliver(genTarget, failReplyText(failLine, userReason, [creds.apiKey]))
+              .catch((err) => log.warn(`生图失败应答发送失败 (${genTarget}): ${err.message}`))
+            if (fromCommand) return { ok: false }
           }
           const rawReason = String(e.message || '')
           // 错误信息里带上「当前协议」（chat 协议自己已带前缀，别重复拼）
           const reason = /生图\([^)]*协议\)/.test(rawReason)
             ? rawReason.slice(0, 140)
             : `生图(${creds.protocol}协议)失败：${rawReason.slice(0, 140)}`
-          throw new Error(`${reason}${canReply
-            ? '｜已把失败如实告诉用户，本轮不要再发任何消息，也不要重试、不要改提示词再调一次'
+          const reported = new Error(`${reason}${canReply
+            ? '｜本插件已尝试告知用户，本轮不要再发任何消息，也不要重试、不要改提示词再调一次'
             : '｜不要重试'}`)
+          throw reported
         }
 
         const buf = fs.readFileSync(file)
@@ -831,12 +916,13 @@ export default {
           ms: Date.now() - t0,
           mode: refs.length ? 'edit' : 'generate',
           protocol: creds.protocol,
-          ...(tiers ? { size, quality } : {}),
+          ...(size ? { size } : {}),
+          ...(tiers && quality ? { quality } : {}),
           refs: refs.length,
           actualSize: px ? `${px.w}x${px.h}` : null,
         }
         log.info(`[生图] (${out.protocol}) ${out.mode === 'edit' ? '图生图' : '生图'}完成 (${out.ms}ms, ${out.bytes}B, `
-          + `请求尺寸=${tiers ? size : '上游默认'}, 实际=${out.actualSize || '?'}${refs.length ? `, ref=${refs.join(' + ')}` : ''}, `
+          + `请求尺寸=${size || '上游默认'}, 实际=${out.actualSize || '?'}${refs.length ? `, ref=${refs.join(' + ')}` : ''}, `
           + `${Object.keys(extras).length ? `额外字段=${Object.keys(extras).join(',')}, ` : ''}prompt=${prompt.slice(0, 60)}) → ${file}`)
         if (!canReply) return out
 
@@ -845,6 +931,43 @@ export default {
         return { ...out, target: genTarget, message_id: r?.messageId ?? r?.id ?? null }
         } finally {
           generating = false
+        }
+    }
+    bot.registerTool('generate_image', imageTool)
+
+    bot.registerCommand('draw', {
+      permission: 'any',
+      description: '直接生成图片：群聊同一条消息发送 @机器人 /draw 提示词；私聊可直接使用',
+      async handler(ev) {
+        if (ev.isGroup && !ev.mentionedSelf) {
+          ev.stopped = true
+          ev.stopReason = 'imagegen:draw-requires-mention'
+          return
+        }
+        if (!cfg.enabled) {
+          ev.stopped = true
+          ev.stopReason = 'imagegen:draw-disabled'
+          await bot.deliver(ev.chatKey, '生图功能当前未启用')
+          return
+        }
+        const match = String(ev.text || '').trim().match(/^\/draw(?:\s+([\s\S]*))?$/i)
+        const prompt = String(match?.[1] || '').trim()
+        ev.stopped = true
+        ev.stopReason = 'imagegen:draw'
+        if (!prompt) {
+          await bot.deliver(ev.chatKey, '用法：/draw 提示词')
+          return
+        }
+        try {
+          const result = await executeImage({ prompt, target: ev.chatKey }, {
+            fromCommand: true,
+            masterBypass: ev.sender?.isMaster === true,
+          })
+          if (result?.blocked && !result.replied) await bot.deliver(ev.chatKey, result.suggestedText || FALLBACK_BUSY)
+        } catch (e) {
+          // 上游生图失败已由执行器代答，这里只处理其他异常。
+          await bot.deliver(ev.chatKey, failReplyText('⚠️ 生图暂时不可用', e?.message || '未知错误', [credsNow().apiKey]))
+          log.warn(`/draw 失败 (${ev.chatKey}): ${e.message}`)
         }
       },
     })
@@ -863,42 +986,11 @@ export default {
         const target = String(args.target || '')
         const m = /^(group|private):(\d{1,12})$/.exec(target)
         if (!m) throw new Error(`target 格式错误: "${target}"，应为 group:<群号> 或 private:<QQ号>`)
-        const kind = m[1]
-        const gid = m[2]
         const raw = String(args.user || '').trim().replace(/^@/, '')
         if (!raw) throw new Error('user 不能为空（QQ 号，或群会话里的群名片/昵称）')
 
-        if (!/^\d{5,12}$/.test(raw)) {
-          // 昵称 → QQ 号要读群成员表；这个能力在适配器里（契约：bot.onebot.fetchAvatar），不在这重复实现
-          if (kind !== 'group') throw new Error('私聊里只能按 QQ 号取头像')
-          if (typeof bot.onebot?.fetchAvatar !== 'function') throw new Error(`群里没找到「${raw}」—— 换成 QQ 号再试`)
-          return await bot.onebot.fetchAvatar(target, raw)
-        }
-
-        // QQ 头像是公开 CDN（协议端没有可用头像接口，实测 `get_qq_avatar` 回"不支持的Api"）
-        const qq = raw
-        const dir = avatarDirNow()
-        fs.mkdirSync(dir, { recursive: true })
-        const file = path.join(dir, `${qq}.jpg`)
-        const cacheMs = (Number(cfg.avatarCacheHours) > 0 ? Number(cfg.avatarCacheHours) : 24) * 3600 * 1000
-        let cached = false
-        try {
-          const st = fs.statSync(file)
-          if (st.isFile() && st.size > 100 && Date.now() - st.mtimeMs < cacheMs) cached = true
-        } catch { /* 没有或过期 → 重新下载 */ }
-        const url = `https://q1.qlogo.cn/g?b=qq&nk=${qq}&s=640`
-        if (!cached) {
-          const res = await fetch(url, { signal: AbortSignal.timeout(20000) })
-          if (!res.ok) throw new Error(`头像下载失败: HTTP ${res.status}`)
-          const buf = Buffer.from(await res.arrayBuffer())
-          if (buf.length < 100) throw new Error('头像下载失败: 内容过小（可能不是图片）')
-          atomicWriteFileSync(file, buf) // 原子替换（Windows 上 rename 被占用会退避重试）
-        }
-        const real = fs.realpathSync(file)
-        const bytes = fs.statSync(real).size
-        log.info(`[头像] ${qq} → ${real}（${cached ? '用缓存' : '刚下载'} ${bytes} 字节）`)
-        // path 在 workspace 下 → 天然过 generate_image 的参考图白名单，不需要加特例
-        return { ok: true, user_id: qq, name: raw, path: real, url, cached, bytes }
+        if (typeof bot.onebot?.fetchAvatar !== 'function') throw new Error('头像服务未就绪')
+        return await bot.onebot.fetchAvatar(target, raw)
       },
     })
   },

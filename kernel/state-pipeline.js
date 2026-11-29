@@ -345,6 +345,26 @@ export function createDeliver({ onebot, log = console, adminQq = null, longForwa
     log.info(`[出站] 发送 ${to} (id=${messageId ?? '?'}, ${out.text.length} 字, ${mode}${safe.hits.length ? ', 脱敏 ' + safe.hits.join('/') : ''})`)
     // 留档 + markSent：留档失败绝不反报"发送失败"（话已经发出去了）
     await afterSend(rec)
+    if (out.splitPlan) {
+      const { parts, delayMs } = out.splitPlan
+      rec.split = true
+      rec.status = 'sent'
+      rec.parts = [{ index: 1, status: 'sent', messageId, text: rec.text }]
+      // 首条确认成功才启动尾条；不在装饰阶段留下后台定时发送。
+      for (let i = 1; i < parts.length; i++) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs * (i === 1 ? 2 : 1)))
+        try {
+          const tail = await deliver(to, parts[i], { turnCtx: out.turnCtx })
+          rec.parts.push({ index: i + 1, status: 'sent', messageId: tail.messageId, text: tail.text })
+        } catch (e) {
+          log.warn(`[拆条] 第 ${i + 1} 条发送未确认 (${to}): ${e.message}`)
+          rec.status = 'partial'
+          rec.parts.push({ index: i + 1, status: 'unknown', messageId: null })
+          for (let j = i + 1; j < parts.length; j++) rec.parts.push({ index: j + 1, status: 'not_sent', messageId: null })
+          break
+        }
+      }
+    }
     return rec
   }
 

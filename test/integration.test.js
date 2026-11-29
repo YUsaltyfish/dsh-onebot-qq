@@ -49,7 +49,7 @@ after(async () => {
   }
 })
 
-test('1. 全量装配：9 子插件 + 9 原生工具 + 7 命令 + 单例（重复 apply 返回同一 kernel）', async (t) => {
+test('1. 全量装配：9 子插件 + 9 原生工具 + 8 命令 + 单例（重复 apply 返回同一 kernel）', async (t) => {
   const h = await bootKernel({ config: { pacing: { merge: { enabled: false } } } })
   t.after(() => h.dispose())
   // 不写死数量：新增子插件不该让测试红
@@ -66,8 +66,8 @@ test('1. 全量装配：9 子插件 + 9 原生工具 + 7 命令 + 单例（重�
     assert.ok(h.kernel.toolDefs.has(name), `应注册原生工具 ${name}`)
   }
   assert.ok(h.kernel.toolDefs.size >= 9, `原生工具至少 9 个，实际 ${[...h.kernel.toolDefs.keys()].join(',')}`)
-  assert.equal(h.kernel.commands.size, 7, `命令 7 个，实际 ${[...h.kernel.commands.keys()].join(',')}`)
-  for (const cmd of ['help', 'status', 'reset', 'resetall', 'cancel', 'history', 'quota']) {
+  assert.equal(h.kernel.commands.size, 8, `命令 8 个，实际 ${[...h.kernel.commands.keys()].join(',')}`)
+  for (const cmd of ['help', 'status', 'reset', 'resetall', 'cancel', 'history', 'quota', 'draw']) {
     assert.ok(h.kernel.commands.has(cmd), `应注册 /${cmd}`)
   }
   const again = await h.kernel.constructor // 保持断言 API 形状

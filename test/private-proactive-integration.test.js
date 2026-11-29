@@ -74,7 +74,6 @@ test('私聊主动轮真实协议：身份、记忆/表情初始化、不拉群�
   assert.equal(h.kernel.activeTurns.size, 0)
   const { sid, turn, exec } = started(h)
   assert.equal(turn.isMaster, true)
-  assert.ok(turn.stickerOffer)
   const send = h.ctx._registeredTools.get('mcp__qq__send_message')
   await send.execute({ target: 'group:20001', text: '突然想到一件开心的事', reply_to: 123 }, exec)
   await send.execute({ target: h.key, text: '也想顺便告诉你' }, exec)
@@ -309,7 +308,6 @@ test('群冷场候选带本群记忆、表情和字数上限，不称群里正�
   assert.match(text, /\[本群记忆:/)
   assert.match(text, /\[表情:/)
   const { turn } = started(h)
-  assert.ok(turn.stickerOffer)
 })
 
 test('群主动/续聊候选跨入免打扰：异步历史完成后不再提交', async (t) => {

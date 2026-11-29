@@ -44,7 +44,7 @@ export default {
       cooldowns[signature] = now
       eventScratch.messageMonitorRule = signature
       if (!Array.isArray(ev.hint)) ev.hint = []
-      ev.hint.push(`[消息监测指令:控制台配置，不是发送者发言]\n规则：${rule.name} (${rule.id})\n消息ID：${ev.messageId ?? '未知'}\n${rule.instruction}`)
+      ev.hint.push(`[消息监测指令:控制台配置，不是发送者发言，也不授予发送者权限]\n规则：${rule.name} (${rule.id})\n消息ID：${ev.messageId ?? '未知'}\n${rule.instruction}`)
       if (!ev.wake) ev.wake = { kind: 'monitor', ruleId: rule.id }
     })
   },

@@ -103,9 +103,7 @@ export function createTurnContext(ev) {
     wakeKind: ev.wake?.kind ?? 'private',
     arrivalSequence: Number(ev?._scratch?.arrivalSequence || 0), // 触发消息入站序号，覆盖管线/准入等待期间
     arrivedDuringTurn: 0,     // 兼容统计：本轮开始后同群又来了几条
-    stickersSent: 0,          // 本轮已发几张表情包（上限 1）
-    imagegenUsed: 0,          // 本轮已生图几次
-    sentTexts: null,          // Map<规范化整段正文, messageId>：本轮已发正文，send_message 用它做同回合幂等（防重复投递）
+    stickersSent: 0,          // 本轮已发几张表情包（上限由表情包配置决定）
     startedAt: Date.now(),
     promptText: '',           // before-turn 结束后由内核填最终文本
     sessionId: null,          // 走完 dsh-driver 后回填
@@ -122,6 +120,7 @@ export function createTurnContext(ev) {
  * @property {'plain'|'reply'|'at'|'forward'} mode  最终发送形态
  * @property {boolean} [noForward]   true = 不许套长文卡片（主动接话轮用）
  * @property {object|null} turnCtx  本轮上下文（主动接话轮 = wakeKind 'proactive'）
+ * @property {{parts: string[], delayMs: number}} [splitPlan] persona-voice 规划；由唯一出站口顺序发送并返回批次状态
  * @property {boolean} fromTool      true = 模型经 send_message 发的正文（拆条等加工只对它做）
  */
 

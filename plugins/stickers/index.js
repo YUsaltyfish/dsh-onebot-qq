@@ -285,15 +285,24 @@ export default {
 
     /** 清单（模型主动问时才给）：刚收未打标的排最前，后面接 shelf 那份（旧图照旧）。 */
     async function catalogLocked(s, limit) {
-      const lim = Number(limit) || 30
+      const requested = limit == null ? 30 : Number(limit)
+      const lim = Math.max(1, Math.min(100, Math.trunc(Number.isNaN(requested) ? 30 : requested)))
       await pruneLocked(s)
       const fresh = readIndex(dir).items
-        .filter((i) => !i.blocked && i.file && !i.tagged)
+        .filter((i) => !i.blocked && i.file && !i.tagged && fs.existsSync(path.join(dir, i.file)))
         .sort((a, b) => (b.ts || 0) - (a.ts || 0))
         .slice(0, Math.max(1, Math.round(lim / 3)))
         .map((i) => `#${i.id} （刚收的，还没打标 · 可当语气图随便用）`)
       const body = s.catalog(lim) || ''
-      return fresh.concat(body ? [body] : []).join('\n')
+      const seen = new Set()
+      return fresh.concat(body ? body.split('\n') : [])
+        .filter((line) => {
+          const id = line.match(/^#\d+/)?.[0]
+          if (!id || seen.has(id)) return false
+          seen.add(id)
+          return true
+        })
+        .slice(0, lim).join('\n')
     }
 
     /** 随机池大小（只读盘，不排队）：掷骰前置判断"挑得到才提示"。 */
@@ -387,8 +396,6 @@ export default {
       offerAt.set(ev.chatKey, now)
       // 结合语境：能从最近聊天里对上一个标签就点名，比"随便发一张"更容易被用上
       const tag = matchContextTag(ev)
-      // 记进本轮上下文：send_message 的返回里会再轻推一句（模型更容易顺手带上）
-      ev._scratch.turnExtras = { ...(ev._scratch.turnExtras || {}), stickerOffer: { tag: tag || '' } }
       // 提示要"顺手"，但**不能写成唯一答案**：句式轮换 + 明确许可自选词，
       // 否则模型会把同一句照抄 40 多次、每轮都发同一张（2026-10-26 实测）。
       const lead = tag
@@ -411,26 +418,26 @@ export default {
      * 发一张表情包（本插件唯一的发送实现）：工具 send_sticker 与内核 send_message 的 sticker 参数都走这里。
      * target 只认会话键；每轮上限 / 主动接话条数上限都在这里判，避免两套计数。
      */
-    async function sendStickerTo(target, query = '', turnCtx = null) {
+    const pendingStickers = new WeakMap()
+    async function sendStickerTo(target, query = '', turnCtx = null, caption = '') {
       if (!/^(group|private):\d{1,12}$/.test(String(target || ''))) return { ok: false, reason: `target 格式不对: ${target}` }
       const turn = turnCtx || bot.currentTurn(target)
       const cap = maxPerTurn()
-      if ((turn?.stickersSent || 0) >= cap) return { ok: false, reason: `这轮已经发过 ${turn.stickersSent} 张了（每轮上限 ${cap}）` }
-      // 本轮正文若刚被拆条（尾巴还在定时发），等尾巴发完再发图：顺序才像"说完话补一张"
-      if (turn?.splitTail) {
-        await Promise.race([
-          Promise.resolve(turn.splitTail).catch(() => {}),
-          new Promise((resolve) => setTimeout(resolve, 12000)),
-        ])
+      const pending = turn ? pendingStickers.get(turn) || 0 : 0
+      if (turn && (turn.stickersSent || 0) + pending >= cap) return { ok: false, reason: `达到本轮表情包上限（${cap} 张，含发送中）` }
+      // 两种工具共享预留额度，避免并发挑图时同时通过上限检查。
+      if (turn) pendingStickers.set(turn, pending + 1)
+      try {
+        const hit = await pick(query)
+        if (!hit.ok) return hit
+        await bot.sendMedia(target, cqImage(hit.path), caption)
+        if (turn) turn.stickersSent = (turn.stickersSent || 0) + 1
+        noteSent(hit.id)
+        log.info(`[表情] 发出 #${hit.id}${hit.untagged ? '(新收未打标)' : ''} → ${target} (${(hit.tags || []).join('/') || '无标注'})`)
+        return { ok: true, target, pick: { id: hit.id, tags: hit.tags, untagged: hit.untagged } }
+      } finally {
+        if (turn) pendingStickers.set(turn, pendingStickers.get(turn) - 1)
       }
-      const hit = await pick(query)
-      if (!hit.ok) return hit
-      // 说明文字原样交给内核（脱敏 / CQ 转义是 sendMedia → deliver 的事，插件不写第二份）
-      await bot.sendMedia(target, cqImage(hit.path), '')
-      if (turn) turn.stickersSent = (turn.stickersSent || 0) + 1
-      noteSent(hit.id)
-      log.info(`[表情] 发出 #${hit.id}${hit.untagged ? '(新收未打标)' : ''} → ${target} (${(hit.tags || []).join('/') || '无标注'})`)
-      return { ok: true, target, pick: { id: hit.id, tags: hit.tags, untagged: hit.untagged } }
     }
     // 内核 send_message 的 sticker 参数通过这个共享槽拿到"挑图 + 发送"（插件没启用时就没人注册 → 内核如实报）
     bot.shared.stickerSend = ({ target, query, turnCtx }) => sendStickerTo(target, query, turnCtx)
@@ -440,7 +447,7 @@ export default {
         + '**只有本轮提示里出现 `[表情:…]` 才发**（历史旧标记不算；本轮没提示 = 不发；对方明确要表情包时例外）。'
         + 'query 给心情/关键词（「无语」「夸人」「震惊」）或 `#12` 点名；什么都不给 = 真随机挑一张；同一张反复用没问题。'
         + '关键词没命中会随便给你一张；只有点名没找到才返回 ok:false —— 那时别改发别的图，也别在正文里解释。'
-        + '**最快的方式是不单独调本工具**：发正文时给 send_message 加 sticker:"关键词" 即可一并带出。一轮最多一张。',
+        + '**最快的方式是不单独调本工具**：发正文时给 send_message 加 sticker:"关键词" 即可一并带出；共享每轮上限可在控制台调整。',
       // DSH `defineTool` 的 parameters 是**扁平**的「属性名 → 值 schema」映射（不是 JSON Schema 的
       // `{type:'object',properties}`）；required 写在属性上 `required: true`。
       parameters: {
@@ -451,7 +458,7 @@ export default {
         const turn = bot.currentTurn()
         const target = turn?.chatKey
         if (!target) return { ok: false, reason: '没有进行中的会话（send_sticker 只能在回话轮里用）' }
-        return sendStickerTo(target, args?.query ?? args?.mood ?? '', turn)
+        return sendStickerTo(target, args?.query ?? args?.mood ?? '', turn, args?.text ?? '')
       },
     })
 
@@ -460,7 +467,7 @@ export default {
       description: '列出库里可用表情包的清单（编号 · 标签/关键词）与库现状。'
         + '想先看看有什么再挑、或要按编号点名（send_sticker 传 query:"#12"）时用它；不用每轮都看。',
       parameters: {
-        limit: { type: 'number', description: '最多列几条，默认 30' },
+        limit: { type: 'number', description: '最多列几条，默认 30，范围 1–100（超出时夹到边界）' },
       },
       execute: async (args) => withShelf(async (shelf) => {
         try {

@@ -102,6 +102,52 @@ test('协议端适配器：群历史同时带 message_id/message_seq（多数实
   assert.equal(call.params.count, 5)
 })
 
+test('适配器头像：数字号与昵称共享缓存；目录与缓存时长热更新生效', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqbot-avatar-config-'))
+  const adapter = new OneBotAdapter({
+    httpUrl: 'http://127.0.0.1:9', log: quiet,
+    defaultAvatarDir: path.join(dataDir, 'default-avatars'),
+    avatarDir: path.join(dataDir, 'first-avatars'),
+    avatarCacheHours: 24,
+  })
+  adapter.resolveMemberByName = async () => 50001
+  adapter._members = async () => []
+  const originalFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls += 1
+    return new Response(Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(200, 1)]), { status: 200 })
+  }
+  t.after(() => {
+    globalThis.fetch = originalFetch
+    adapter.close()
+  })
+
+  const first = await adapter.fetchAvatar('group:20001', '50001')
+  assert.match(first.path, /first-avatars/)
+  const byName = await adapter.fetchAvatar('group:20001', '奶茶')
+  assert.equal(byName.cached, true)
+  assert.equal(calls, 1)
+
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
+  fs.utimesSync(first.path, old, old)
+  adapter.applyConfig({ avatarCacheHours: 1 })
+  const shorterCache = await adapter.fetchAvatar('group:20001', '50001')
+  assert.equal(shorterCache.cached, false, '缩短缓存时长后应重新下载')
+  assert.equal(calls, 2)
+
+  const secondDir = path.join(dataDir, 'second-avatars')
+  adapter.applyConfig({ avatarDir: secondDir })
+  const reconfigured = await adapter.fetchAvatar('group:20001', '50001')
+  assert.match(reconfigured.path, /second-avatars/)
+  assert.equal(reconfigured.cached, false)
+  assert.equal(calls, 3)
+
+  adapter.applyConfig({ avatarDir: '', avatarCacheHours: 0 })
+  assert.equal(adapter.avatarDir, path.join(dataDir, 'default-avatars'))
+  assert.equal(adapter.avatarCacheHours, 24)
+})
+
 test('协议端适配器：get_status 明确 online=false/good=false 优先判异常；心跳 good 进 health', async (t) => {
   const fake = createFakeOneBot()
   const urls = await fake.start()

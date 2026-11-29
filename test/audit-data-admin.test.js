@@ -492,7 +492,10 @@ test('群记忆：首轮给指针不贴正文；文件未变 0 字符；更新�
   const text = typeof res === 'string' ? res : JSON.stringify(res)
   assert.ok(text.includes('爱聊'), 'read_memory 返回正文')
   assert.equal(text.includes('<!-- n=3'), false, '剥掉记账注释')
-  await assert.rejects(() => tool.execute({ target: 'group:../etc/passwd' }), /target|群号/)
+  // 原生入口会把普通会话提供的 target 归一到当前 QQ 线，再由工具读取；
+  // 不能让模型借非法 target 跨线，且不把旧的插件层格式错误当成入口契约。
+  const normalized = await tool.execute({ target: 'group:../etc/passwd' })
+  assert.equal(normalized.target, `group:${GROUP_ID}`)
 })
 
 // ─────────────────────────────────────────────────────────────────────────────

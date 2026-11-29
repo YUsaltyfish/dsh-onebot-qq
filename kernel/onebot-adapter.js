@@ -11,7 +11,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { resolveDataDir } from '../platform/paths.js'
+import { DEFAULT_AVATAR_SUBDIR, resolveDataDir } from '../platform/paths.js'
 import { fromOneBotFileRef } from '../platform/cq-file.js'
 import { atomicWriteFileSync } from '../platform/atomic.js'
 
@@ -57,9 +57,9 @@ function recallFailureText(raw, timedOut = false) {
 export class OneBotAdapter {
   /**
    * @param {{wsUrl?: string, wsToken?: string, httpUrl: string, httpToken?: string, selfId?: number|string|null, log?: object,
-   *          avatarDir?: string, avatarCacheHours?: number}} cfg
+   *          avatarDir?: string, defaultAvatarDir?: string, avatarCacheHours?: number}} cfg
    */
-  constructor({ wsUrl = '', wsToken = '', httpUrl, httpToken = '', selfId = null, log = console, avatarDir = '', avatarCacheHours = 24 }) {
+  constructor({ wsUrl = '', wsToken = '', httpUrl, httpToken = '', selfId = null, log = console, avatarDir = '', defaultAvatarDir = '', avatarCacheHours = 24 }) {
     this.wsUrl = wsUrl
     this.wsToken = wsToken || httpToken
     this.httpUrl = String(httpUrl || '').replace(/\/+$/, '')
@@ -67,9 +67,10 @@ export class OneBotAdapter {
     this.selfId = selfId != null ? Number(selfId) : null
     this.selfNickname = null // get_login_info 拿到；留档与合并转发卡片的节点名要用
     this.log = log
-    // 头像缓存目录由宿主注入（通常是 <dataDir>/avatars）；单独实例化时退回 dataDir 派生，不用系统临时目录。
-    this.avatarDir = avatarDir || path.join(resolveDataDir(''), 'avatars')
-    this.avatarCacheHours = avatarCacheHours
+    // 头像缓存目录默认由宿主按实例数据目录注入；单独实例化时退回 DSH 数据根下的 qq_avatars。
+    this.defaultAvatarDir = defaultAvatarDir || path.join(resolveDataDir(''), DEFAULT_AVATAR_SUBDIR)
+    this.avatarDir = String(avatarDir || '').trim() || this.defaultAvatarDir
+    this.avatarCacheHours = Number(avatarCacheHours) > 0 ? Number(avatarCacheHours) : 24
     this.ws = null
     this.closed = false
     this.handlers = new Set()
@@ -131,8 +132,8 @@ export class OneBotAdapter {
     return () => this.handlers.delete(fn)
   }
 
-  /** 热更新连接参数（控制台改 wsUrl/token 后调用）：地址变了就重连。 */
-  applyConfig({ wsUrl, wsToken, httpUrl, httpToken } = {}) {
+  /** 热更新连接与头像缓存参数（控制台 reloadConfig 调用）：连接地址变了就重连。 */
+  applyConfig({ wsUrl, wsToken, httpUrl, httpToken, avatarDir, avatarCacheHours } = {}) {
     const next = {
       wsUrl: wsUrl ?? this.wsUrl,
       wsToken: wsToken ?? this.wsToken,
@@ -146,6 +147,11 @@ export class OneBotAdapter {
     this.wsToken = next.wsToken
     this.httpUrl = String(next.httpUrl || '').replace(/\/+$/, '')
     this.httpToken = next.httpToken
+    if (avatarDir !== undefined) this.avatarDir = String(avatarDir || '').trim() || this.defaultAvatarDir
+    if (avatarCacheHours !== undefined) {
+      const hours = Number(avatarCacheHours)
+      this.avatarCacheHours = Number.isFinite(hours) && hours > 0 ? hours : 24
+    }
     if (wsChanged && wasLive && !this.closed) {
       this._forceReconnect(4001, 'config changed')
     }

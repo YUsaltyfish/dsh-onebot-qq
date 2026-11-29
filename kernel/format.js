@@ -284,8 +284,8 @@ export function imagePixelSize(buf) {
 
 /**
  * 按参考图比例挑"1K 档"出图尺寸（gpt-image 原生档位）。
- * 为什么不能留空 size：实测 —— 不传或传 `auto` 都给 2048x2048，且不跟原图竖/横比例，
- * 所以默认由内核按主参考图（第一张）的比例选最近档。
+ * 注意：现在生图插件按参考图**真实比例**换算（1k/2k/4k 长边），不再用这个三档粗分；
+ * 保留导出只为兼容旧调用方。
  */
 export function pickImageSizeByRatio(buf) {
   const px = imagePixelSize(buf)
@@ -586,9 +586,9 @@ export function normalizeEvent(rawEvent, selfId, adminQq = null) {
 
 // ============================================================
 // 拼 prompt —— 槽位顺序是硬约定，别随手挪：
-//   头契约+会话ID/消息ID → 唤醒标记 → 说话人+正文 → 附件/引用/卡片 → 图片路径
-//   → 群上文 → hint 数组 → 尾契约
-// 为什么尾巴要再提一次契约：模型最容易忘"只写正文 = 群里收不到"，而它读到最后看的正是尾巴。
+//   头部+会话ID/消息ID → 唤醒标记 → 说话人+正文 → 附件/引用/卡片 → 图片路径
+//   → 群上文 → hint 数组
+// 发送约束只在头部说明一次；主动聊天候选允许静默，避免与普通回话规则冲突。
 // ============================================================
 
 /**
@@ -600,11 +600,11 @@ export function buildPromptText(ev, opts = {}) {
   const chatTag = greeted
     ? `[本条消息ID ${ev.messageId ?? '-'}]`
     : `[QQ会话 ${ev.chatKey}｜本条消息ID ${ev.messageId ?? '-'}]`
-  const head = `[QQ线:回话须调工具] ${chatTag} `
+  const head = `[QQ线:要向对方发送文字时调用 send_message；主动候选可静默] ${chatTag} `
   const { humanMsgs = 0, silenceMs = 0, unanswered = 0 } = ev._scratch?.proactiveContext ?? {}
   const maxChars = Number(opts.proactiveMaxChars)
   const lengthHint = maxChars > 0 ? `单条尽量不超过 ${maxChars} 字。` : ''
-  const canSkip = `${lengthHint}没合适的话就别调发送工具。`
+  const canSkip = `${lengthHint}没合适的话可以不发。`
   // 唤醒标记：关键词/接续/主动接话各自一句短标记（完整口吻规则在 QQ 线的 CLAUDE.local.md，别在这儿堆）
   const wakeMark = ev.wake?.kind === 'keyword' ? `[关键词:${ev.wake.keyword}] `
     : ev.wake?.kind === 'monitor' ? '[消息监测命中:以下是群友的真实消息,按对应规则提示处理] '
@@ -630,5 +630,5 @@ export function buildPromptText(ev, opts = {}) {
   const ctx = ev.historyBlock ? `\n${ev.historyBlock}` : ''
   const hints = ev.hint?.length ? `\n${ev.hint.join(' ')}` : ''
   // 双保险：拼好的 prompt 再兜一道合法化 —— 历史里只要带一个孤立代理，上游就整轮 400
-  return toWellFormedText(head + wakeMark + speaker + (ev.text || '') + fileHint + quote + cardHint + imgHint + ctx + hints + '\n[提醒:只写正文收不到]')
+  return toWellFormedText(head + wakeMark + speaker + (ev.text || '') + fileHint + quote + cardHint + imgHint + ctx + hints)
 }

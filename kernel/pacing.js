@@ -35,7 +35,7 @@ export const REPLY_DEFAULTS = {
   topicWindowMs: 600000,     // 机会窗口：到点后再等多久的合适时机（10 分钟）
   topicMinMsgs: 3,           // 窗口内至少几条消息才按"话题"挑时机（防单条消息就接）
   sensitivity: 0.45,         // 语境敏感度 0~1（越高越挑"值得接"的时机）
-  maxChars: 140,             // 主动接话单条字数上限（提示用；超了照发但记日志）
+  maxChars: 140,             // 主动接话建议字数（写入提示；超长只记日志，不截断）
   groups: [],                // 允许主动接话的群号（数组或 {"群号": true} 对象都认）
   quietHours: { enabled: true, start: '23:00', end: '08:00', timeZone: 'Asia/Shanghai' },
   privateChats: [],          // 允许主动问候的 QQ 数字数组；与群共用 enabled 总闸

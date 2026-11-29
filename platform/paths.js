@@ -13,6 +13,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 export const isWin = process.platform === 'win32'
+export const DEFAULT_AVATAR_SUBDIR = 'qq_avatars'
 
 /** DSH 数据根：显式配置 > $DSH_HOME > ~/.dsh */
 export function resolveDshHome(env = process.env, home = os.homedir()) {

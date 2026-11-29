@@ -41,7 +41,6 @@ test('表情主动想起：私聊与群聊都掷骰提醒（2026-11-04 起私聊
   const dm = ev('private:10001', false)
   h.hooks['before-turn'](dm)
   assert.ok(dm.hint.some((x) => x.includes('[表情:')), `私聊应提示可发表情，实际 hint=${JSON.stringify(dm.hint)}`)
-  assert.ok(dm._scratch.turnExtras?.stickerOffer, '私聊应记进本轮上下文')
 
   const grp = ev('group:20001', true)
   h.hooks['before-turn'](grp)

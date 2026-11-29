@@ -434,6 +434,7 @@ test('CMD-7 /history：群历史进 prompt 并放行进模型；命令后正题�
   const prompt = await waitFor(() => h.ctx._prompts[0], { label: '/history 进模型' })
   const text = prompt.content[0].text
   assert.ok(text.includes('之前聊到火锅'), '历史进 prompt')
+   assert.ok(text.includes(`群友(QQ:${OTHER_QQ}): 之前聊到火锅`), '历史行必须带 QQ 号，避免同名归属错误')
   assert.ok(text.includes('哪家好吃'), '命令后的正题保留')
 })
 
@@ -663,6 +664,16 @@ test('CMD-7b /history 上限 500：请求条数被夹到 500，默认仍是 50',
   await emitRaw(h.kernel, groupAtEvent({ text: '/history', messageId: 62 }))
   await waitFor(() => asked.length >= 2, { label: '/history 默认' })
   assert.equal(asked[1], 52, `不带参数应默认 50（请求 50+2），实际 ${asked[1]}`)
+
+  for (const [i, invalid] of ['0', '-5', '1.5'].entries()) {
+    await emitRaw(h.kernel, groupAtEvent({ text: `/history ${invalid}`, messageId: 63 + i }))
+    await waitFor(() => h.sent.some(s => s.wire.includes('条数必须是正整数')))
+    assert.equal(asked.length, 2, '无效条数不请求协议端')
+    h.sent.length = 0
+  }
+  await emitRaw(h.kernel, groupAtEvent({ text: '/history 看看2026年的话题', messageId: 66 }))
+  await waitFor(() => asked.length === 3)
+  assert.equal(asked[2], 52, '不能把问题里的数字当成条数')
 })
 
 test('send_message 的 sticker 参数：插件没装/没开 → 如实说被忽略；装了 → 走 shared 钩子发出', async (t) => {
@@ -701,7 +712,17 @@ test('send_message 同回合幂等：同一条正文重复调用只真发一次�
   assert.equal(r1.duplicate, undefined, '第一次正常发')
   assert.equal(r2.duplicate, true, '第二次同文调用被幂等挡住')
   assert.equal(r2.message_id, r1.message_id, '返回上一条 message_id，模型不会以为没发出去')
-  assert.equal(h.sent.filter((s) => s.kind === 'msg').length, 1, '只真发一条')
+  const stickerCalls = []
+  h.kernel.shared.stickerSend = async ({ target, query }) => {
+    stickerCalls.push({ target, query })
+    return { ok: true }
+  }
+  const duplicateWithSticker = await send.execute({ target: chat, text: longText, sticker: '#5' }, exec)
+  assert.equal(duplicateWithSticker.duplicate, true, '重复正文仍然被挡')
+  assert.deepEqual(duplicateWithSticker.sticker, { ok: true }, '重复正文不应吞掉显式要求的表情')
+  assert.deepEqual(stickerCalls, [{ target: chat, query: '#5' }])
+  assert.equal('stickerNote' in duplicateWithSticker, false, '不再重复提示模型追加表情')
+  assert.equal(h.sent.filter((s) => s.kind === 'msg').length, 1, '只真发一条正文')
 
   // 不同正文照常发
   const r3 = await send.execute({ target: `group:${GROUP_ID}`, text: '换一句完全不一样的话。' }, exec)
@@ -721,6 +742,45 @@ test('send_message 同回合幂等：同一条正文重复调用只真发一次�
   assert.equal(r6.ok, true, '跨回合不拦')
   assert.equal(r6.duplicate, undefined)
 })
+
+test('send_message 去重集成：并发、自动拆条、撤回成功与失败', async (t) => {
+  const h = await boot(t, { config: { pluginConfig: {
+    'persona-voice': { splitReplyEnabled: true, splitReplyProbability: 100, splitReplyDelayMs: 0.01 },
+  } } })
+  const send = h.ctx._registeredTools.get('mcp__qq__send_message')
+  const recall = h.ctx._registeredTools.get('mcp__qq__recall')
+  const chat = `group:${GROUP_ID}`
+  h.kernel.dsh.sessions.set(chat, 'sid-dedupe-integration')
+  h.kernel.turnBySession.set('sid-dedupe-integration', { chatKey: chat })
+  const exec = { agent: { session: { id: 'sid-dedupe-integration' } } }
+  const first = '今天准备试做一盘饼干。'
+  const second = '烤箱需要提前预热十分钟。'
+  const text = first + second
+  const [r1, r2, r3] = await Promise.all([
+    send.execute({ target: chat, text }, exec),
+    send.execute({ target: chat, text }, exec),
+    send.execute({ target: chat, text: first }, exec),
+  ])
+  assert.equal(r2.duplicate, true)
+  assert.equal(r3.duplicate, true)
+  await waitFor(() => h.sent.filter((s) => s.kind === 'msg').length === 2)
+  h.kernel.onebot.recall = async () => ({ ok: false, msg: 'denied' })
+  await assert.rejects(recall.execute({ message_id: r1.message_id }, exec), /denied/)
+  assert.equal((await send.execute({ target: chat, text }, exec)).duplicate, true)
+  h.kernel.onebot.recall = async () => ({ ok: true })
+  await recall.execute({ message_id: r1.message_id }, exec)
+  assert.equal((await send.execute({ target: chat, text: first }, exec)).duplicate, true, '撤回首条不解锁整批正文')
+  h.kernel.shared.stickerSend = async ({ target, query }) => ({ ok: true, target, query })
+  const rewritten = await send.execute({ target: chat, text: '今天打算烤一盘饼干。预热烤箱十分钟。', sticker: '#8' }, exec)
+  assert.equal(rewritten.duplicate, true, '换措辞仍被批次限制拦下')
+  assert.deepEqual(rewritten.sticker, { ok: true, target: chat, query: '#8' }, '批次锁只限制正文')
+  assert.equal(r1.split, true)
+  assert.equal(r1.status, 'sent')
+  assert.equal(r1.parts.length, 2)
+  assert.ok(r1.parts.every((p) => p.status === 'sent' && p.message_id))
+  assert.equal(h.sent.filter((s) => s.kind === 'msg').length, 2)
+  h.kernel.turnBySession.set('sid-dedupe-integration', { chatKey: chat })
+  assert.equal((await send.execute({ target: chat, text: first }, exec)).duplicate, undefined, '下一轮正常发送')})
 
 test('WAKE-NOTICE 无身份 notice（点赞 profile_like / bot_offline）：不建会话、不进模型、不留出站', async (t) => {
   const h = await boot(t)

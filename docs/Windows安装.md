@@ -88,7 +88,7 @@ dsh plugin --profile web add link:C:\path\to\dsh-onebot-qq
 **重启 dsh-web**（Ctrl+C 后重新 `dsh web`），日志出现 `dsh-onebot-qq` 输出即挂载成功；还没填 QQ 号会进入「待配置模式」，按 §六 填即可：
 
 ```
-[onebot-qq:kernel] 内核就绪（契约 v1，插件 11/11，工具 10，命令 7）
+[onebot-qq:kernel] 内核就绪（契约 v1，插件 12/12，工具 10，命令 7）
 ```
 
 ## 五、创建数据目录（含默认人设）
@@ -130,7 +130,7 @@ dsh web
    日志会看到（此时**没有**「OneBot WS 已连接」是预期）：
    ```
    [onebot-qq:kernel] 实例配置未完成（缺 adminQq）…控制台可继续配置
-   [onebot-qq:kernel] 内核就绪（契约 v1，插件 11/11，工具 10，命令 7）
+   [onebot-qq:kernel] 内核就绪（契约 v1，插件 12/12，工具 10，命令 7）
    ```
 2. **打开控制台填写**：浏览器打开 <http://127.0.0.1:3080> → **设置 → QQ 控制台**：
    - **总览 → 新手向导**：逐项 ✅/❌（配置文件 / 主人 QQ / OneBot 连接 / 人设 / 生图），每项一句「怎么做」；
@@ -176,7 +176,7 @@ node bin\dsh-onebot-qq.mjs persona use 蓝色大肥鱼
 
 ## 九、图片 / 生图 / 表情包
 
-1. **发本地图**（`send_image`）：图片必须在 `file-transfer.imageWhitelist` 内（默认数据目录 + 系统临时目录），放进 `<dataDir>\workspace\a.png` 即可。
+1. **发本地图**（`send_image`）：图片必须在 `file-transfer.imageWhitelist` 内（默认数据目录 + 系统临时目录），放进 `<dataDir>\workspace\a.png` 即可。图生图参考图使用更窄白名单：临时目录只认 imagegen 专用目录；当前轮收到的图片可使用该轮临时快照。
 2. **生图**（`generate_image`）：控制台「生图」页填 **协议 / API 地址 / 模型 / API Key**，到「运维」点「检查生图配置」；
    或设环境变量（推荐，**环境变量优先于输入框**）：
    ```powershell

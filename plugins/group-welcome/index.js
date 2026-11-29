@@ -391,7 +391,7 @@ export default {
       ev.wake = { kind: 'welcome' }
       ev._scratch.silentFailure = true // runTurn 失败时不往群里发"出错了"，由兜底句池补
       ev.hint.push(`[入群事件:新成员「${name}」(QQ:${qq}) 加入了本群${groupName ? `（${groupName}）` : ''}]`)
-      ev.hint.push(`[入群欢迎任务:调 send_message 发到 ${ev.chatKey}，写一句欢迎语；可以 @ ${qq}（at_qq）；只发一次，别提问、别调其他工具、别发表情包]`)
+      ev.hint.push(`[入群欢迎任务:调 send_message 发到 ${ev.chatKey}，写一句欢迎语；可以在正文中写 [AT:qq=${qq}] 来 @ 新成员]`)
       const style = String(cfg.modelPrompt || '').trim() || DEFAULT_MODEL_PROMPT
       ev.hint.push(`[欢迎风格:${render(style, { name, qq, group: groupName || gid })}]`)
       log.info(`[入群欢迎] 触发模型欢迎 ${ev.chatKey} ← ${name}(${qq})`)

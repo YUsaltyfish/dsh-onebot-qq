@@ -292,9 +292,9 @@ export const CORE_CONTROLS = [
       + '注意：主动接话/续聊默认不 @ 任何人，这里只控制引用（挂哪条消息）。',
   },
   {
-    key: 'pacing.reply.maxChars', group: '主动接话', type: 'int', label: '主动接话最多多少字', unit: '字',
+    key: 'pacing.reply.maxChars', group: '主动接话', type: 'int', label: '主动接话建议字数', unit: '字',
     min: 20, max: 500, step: 10, default: 140,
-    hint: '提示里要求它主动接话别太长；超了照发但会记日志。',
+    hint: '候选提示会建议回复尽量简短；这里只记超长日志，不会截断或阻止发送。',
   },
   {
     key: 'pacing.reply.groups', group: '主动接话', type: 'group', label: '允许主动接话的群',
