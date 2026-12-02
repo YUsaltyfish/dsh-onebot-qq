@@ -51,8 +51,8 @@ function beijingHHMM(sec) {
  */
 function tailText(ev, args, cmd) {
   const text = String(ev.text || '')
-  const at = text.toLowerCase().indexOf(cmd)
-  const tail = at >= 0 ? text.slice(at + cmd.length).trim() : ''
+  const at = text.toLowerCase().indexOf(`/${cmd}`)
+  const tail = at >= 0 ? text.slice(at + cmd.length + 1).trim() : ''
   const argText = Array.isArray(args) ? args.join(' ').trim() : String(args ?? '').trim()
   return tail || argText || (at < 0 ? text.trim() : '')
 }

@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { apply } from '../index.js'
 import { createFakeOneBot } from './fake-onebot.mjs'
-import { createMockCtx, tmpDir, writeInstanceConfig, waitFor, ADMIN_QQ, MEMBER_QQ } from './helpers.mjs'
+import { createMockCtx, startPrompt, endPrompt, tmpDir, writeInstanceConfig, waitFor, ADMIN_QQ, MEMBER_QQ } from './helpers.mjs'
 import { readJsonFile, writeJsonFileSync } from '../platform/atomic.js'
 import { Pipeline, createDeliver, turnStore } from '../kernel/state-pipeline.js'
 import { createEvent } from '../contracts.js'
@@ -46,8 +46,9 @@ async function fixture(t, { qq = ADMIN_QQ, gate = {}, saved = true, groups = [],
 }
 
 function started(h) {
-  const sid = h.ctx._prompts.at(-1).sessionId
-  h.ctx.emit('session/event', { id: sid }, { type: 'turn/start' })
+  const req = h.ctx._prompts.at(-1)
+  const sid = req.sessionId
+  startPrompt(h.ctx, req)
   return { sid, turn: h.kernel.turnBySession.get(sid), exec: { agent: { session: { id: sid } } } }
 }
 
@@ -85,7 +86,7 @@ test('私聊主动轮真实协议：身份、记忆/表情初始化、不拉群�
   assert.ok(timing.lastOutboundAt > 1)
   assert.deepEqual(Object.keys(timing).sort(), ['baselineAt', 'lastInboundAt', 'lastOutboundAt', 'nextAt', 'unanswered'].sort())
   if (process.platform !== 'win32') assert.equal(fs.statSync(h.stateFile).mode & 0o777, 0o600)
-  h.ctx.emit('session/event', { id: sid }, { type: 'turn/end' })
+  endPrompt(h.ctx, h.ctx._prompts.at(-1))
   assert.equal(h.kernel.activeTurns.size, 0)
 })
 

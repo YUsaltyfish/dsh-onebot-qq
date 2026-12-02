@@ -74,6 +74,8 @@ export function createDshDriver(opts) {
   const creating = new Map()      // chatKey -> Promise<sessionId>（同一条线并发时只建一个会话）
   const turnEndFns = new Map()    // sessionId -> Set<fn>
   const turnStartFns = new Map()  // sessionId -> Set<fn>
+  const inputFns = new Map()      // sessionId -> Set<fn>（已写入本轮的 user/message）
+  const queueDiscardFns = new Map() // sessionId -> Set<fn>（取消/编辑移除的待处理输入）
   const unsubs = []               // ctx.on(...) 的 disposer
   const isolatedTasks = new Set() // 调用结束不等于 agent 结束；超时后仍保留隔离和结束订阅
   let closed = false
@@ -141,7 +143,7 @@ export function createDshDriver(opts) {
   /**
    * 订阅某会话的「一轮开始」。返回取消函数。
    * 为什么需要它：`sessionController.prompt()` 只做**入队 admission**，模型真正开始跑
-   * 是之后才发生的；引用锚必须等 turn/start 才能绑定到正确的模型回合（而不是"最后一个提交的回合"）。
+   * 是之后才发生的；start 只标记回合边界，输入归属必须等 user/message 的 source.rpcId。
    */
   function onTurnStart(sessionId, fn) {
     let set = turnStartFns.get(sessionId)
@@ -160,6 +162,21 @@ export function createDshDriver(opts) {
     if (!set) turnEndFns.set(sessionId, (set = new Set()))
     set.add(fn)
     return () => set.delete(fn)
+  }
+
+  /** 订阅真实入轮输入 / 公开收件箱丢弃事件；不按 turn/start 猜队首。 */
+  function subscribeInput(map, sessionId, fn) {
+    let set = map.get(sessionId)
+    if (!set) map.set(sessionId, (set = new Set()))
+    set.add(fn)
+    return () => set.delete(fn)
+  }
+  const onInput = (sessionId, fn) => subscribeInput(inputFns, sessionId, fn)
+  const onQueueDiscard = (sessionId, fn) => subscribeInput(queueDiscardFns, sessionId, fn)
+  function fireInput(map, sessionId, payload, label) {
+    for (const fn of map.get(sessionId) ?? []) {
+      try { fn(payload) } catch (e) { log.warn(`${label} 回调异常 (${sessionId}): ${e.message}`) }
+    }
   }
 
   // ── 会话创建 ────────────────────────────────────────────────
@@ -444,26 +461,26 @@ export function createDshDriver(opts) {
   }
 
   /** 统一入口：失败先丢图重发纯文本的降级策略，底层提交走 sessionController。 */
-  async function prompt(sessionId, promptText, imageParts) {
+  async function prompt(sessionId, promptText, imageParts, requestId = crypto.randomUUID()) {
     const content = contentOf(promptText, imageParts)
     try {
-      await submitPrompt(sessionId, content)
+      await submitPrompt(sessionId, content, requestId)
     } catch (e) {
       const kind = content.length > 1 ? classifyImageFailure(e) : ''
       if (!kind) throw e
       log.warn(`${kind === 'size' ? '图片超出 DSH 限额' : '本会话模型不支持图片'}, 丢图重发纯文本 (${sessionId}): ${e.message}`)
       await submitPrompt(sessionId, [
         { type: 'text', text: promptText + degradeSuffix(kind, content.length - 1) },
-      ])
+      ], requestId)
     }
     return true
   }
 
   /** 提交：唯一正确路径就是 sessionController.prompt（理由见文件头）。 */
-  async function submitPrompt(sessionId, content) {
+  async function submitPrompt(sessionId, content, requestId) {
     if (closed) throw new Error('会话驱动已关闭')
     await ctx.sessionController.prompt(
-      { requestId: crypto.randomUUID(), sessionId, mode: 'queue', content },
+      { requestId, sessionId, mode: 'queue', content },
       new AbortController().signal,   // 本驱动不主动中断准入阶段；取消走 cancel()
     )
   }
@@ -738,7 +755,14 @@ export function createDshDriver(opts) {
     const type = event?.type
     if (type === 'turn/start' && turnStartFns.has(session.id)) fireTurnStart(session.id, event)
     else if (type === 'turn/end' && turnEndFns.has(session.id)) fireTurnEnd(session.id, event)
+    else if (type === 'user/message') fireInput(inputFns, session.id, event, 'user/message')
   }))
+  // 官方公开事件带被移除的完整 UserMessage；claim 不发 discarded。
+  // global 必须开启：这些通知从 agent scope 发出，不属于插件自身 scope。
+  unsubs.push(ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+    const sessionId = agent?.session?.id ?? agent?.id
+    if (sessionId) fireInput(queueDiscardFns, sessionId, message, 'inbox/discarded')
+  }, { global: true }))
   // QQ 端没有可点的卡片：选择题会让会话挂起等一个永远不会来的点击，表现就是"卡死"。
   // 只拦 `agent.id` 属于 QQ 会话的请求，其他（网页 / 工作线）必须 return next() ——
   // 否则就是抢答网页的题（agentId 就是 sessionId）。
@@ -789,6 +813,8 @@ export function createDshDriver(opts) {
     }
     turnEndFns.clear()
     turnStartFns.clear()
+    inputFns.clear()
+    queueDiscardFns.clear()
   }
 
   function close() {
@@ -827,6 +853,8 @@ export function createDshDriver(opts) {
     chatModelFallback: () => chatModelFallback && { ...chatModelFallback },
     onTurnStart,
     onTurnEnd,
+    onInput,
+    onQueueDiscard,
     fetchGroupContext,
     fetchGroupContextDetailed,
     syncSessionTitles,

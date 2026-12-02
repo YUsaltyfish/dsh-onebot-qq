@@ -22,6 +22,7 @@ import { Service } from '@deepseek-ai/cordis'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 
@@ -427,9 +428,9 @@ export async function apply(ctx, bundleConfig = {}) {
     plugins: [],
     pluginDefs: [],
     pluginErrors: new Map(),
-    activeTurns: new Map(), // chatKey → TurnContext（**正在跑**的那一轮：turn/start → turn/end）
+    activeTurns: new Map(), // chatKey → TurnContext（本轮真实 user/message 绑定 → turn/end）
     turnBySession: new Map(), // sessionId → TurnContext（同上；工具执行时按 DSH 会话认线）
-    pendingTurns: new Map(), // sessionId → TurnContext[]（prompt 已 admission、等 turn/start 的队列）
+    pendingTurns: new Map(), // sessionId → TurnContext[]（提交前登记，以 requestId 精确匹配入轮/丢弃）
     maintSessionIds: new Set(), // 后台任务会话（群记忆积累等）：工具入口只放行 MAINT_ALLOWED_TOOLS（memory_append）
     dataDir,
     configPath,
@@ -646,17 +647,18 @@ export async function apply(ctx, bundleConfig = {}) {
     if (!target) return null
     return kernel.activeTurns.get(String(target)) || null
   }
-  // DSH 工具执行时 session 是唯一可信身份；ALS 可能来自旧的 agent 循环，只有确认同线才可回退。
+  // DSH 工具执行时 session 是唯一可信身份；明确 session 无绑定时禁止 target/ALS 回退。
   const resolveCurrentTurn = (target, sessionId) => {
-    const bySession = turnOfSession(sessionId)
-    if (bySession) return bySession
+    if (sessionId) return turnOfSession(sessionId)
+    // null 是工具包装明确标记的「本轮没有 QQ 输入」，不能借同线 activeTurns。
+    const fromStore = turnStore.getStore()
+    if (fromStore === null) return null
     const byTarget = turnOfTarget(target)
     if (byTarget) return byTarget
-    const fromStore = turnStore.getStore()
     if (fromStore && (!target || String(fromStore.chatKey) === String(target))) return fromStore
     return null
   }
-  /** 工具执行入口专用：按 DSH 会话 id（exec.agent.session.id）认线，认不出再按模型中给的 target */
+  /** 工具执行入口专用：明确 DSH 会话无绑定，不继承排队轮或 GUI 回合的旧上下文。 */
   const resolveToolTurn = (exec, target) => resolveCurrentTurn(target, exec?.agent?.session?.id)
 
   // ── 内核自带的 2 个核心工具：send_message 与 recall ───────────
@@ -677,7 +679,7 @@ export async function apply(ctx, bundleConfig = {}) {
       sticker: { type: 'string', description: '顺手带一张表情包：心情/关键词（「无语」「夸人」）或 `#12` 点名；只有本轮提示里出现 [表情:…] 时才传（历史旧标记不算），不传 = 不发' },
     },
     async execute(args = {}, exec = null) {
-      // 按本轮 DSH 会话认轮（工具包装会把 exec 传进来）；认不出才回退 target/ALS。
+      // 有 DSH 会话时只认真实输入绑定；无会话的直接调用才允许 target/ALS。
       const turnCtx = resolveToolTurn(exec, args.target)
       const r = await sendDedupe.send(turnCtx, args.target, args.text, () => deliver(args.target, args.text, {
         replyTo: args.reply_to,
@@ -806,6 +808,15 @@ export async function apply(ctx, bundleConfig = {}) {
     deliver: (target, text, opts = {}) => deliver(target, text, { turnCtx: resolveCurrentTurn(target), ...opts }),
     sendMedia: (target, cqBody, caption = '') => deliver.media(target, cqBody, caption),
     currentTurn: (target) => resolveCurrentTurn(target),
+    /** 命令按当前事件准备参考图，不借其他聊天回合的图片或群上文。 */
+    async prepareEventImages(ev) {
+      if (disposed) throw new Error('参考图片处理已中止')
+      await attachQuotedMessage(ev, { required: true })
+      if (disposed) throw new Error('参考图片处理已中止')
+      await loadEventImages(ev, { required: true })
+      if (disposed) throw new Error('参考图片处理已中止')
+      return (ev.imagePaths || []).filter(Boolean).map((file) => fs.realpathSync(file))
+    },
   }
 
   // `bot.linesPool` / `bot.readWakeWords` / `bot.linesSource` / `bot.wakeSource` 是插件之间共享的能力，落到 kernel.shared 上
@@ -898,23 +909,76 @@ export async function apply(ctx, bundleConfig = {}) {
     archive(ev.chatKey, rec)
   }, { order: 0, pluginId: 'kernel:archive' })
 
-  // ── 内置管线钩子 1：斜杠命令分发（intercept 阶段，order 5 最先跑） ──
-  pipeline.use('intercept', async (ev) => {
-    if (ev.stopped) return
-    const t = String(ev.text || '').trim()
-    if (!t.startsWith('/')) return
-    const [head, ...rest] = t.slice(1).trim().split(/\s+/)
-    const def = kernel.commands.get(String(head || '').toLowerCase())
-    if (!def) return
+  // ── 内置管线钩子 1：斜杠命令分发（唤醒判定之后，唯一入口） ──────
+  const commandSeparators = /[\s,，。.!！?？:：;；、()（）【】\[\]"“”‘’]/u
+  // 中文习惯把命令直接贴在唤醒词后面（「唤醒词唤醒词/随机梗图」「/draw一只猫」），所以边界只挡 ASCII 紧贴：
+  // 字母/数字/下划线/连字符算同一个词，避免 https://x/draw、file/draw、/drawer 被误认。
+  const tightBefore = /[A-Za-z0-9_\-.]/u
+  const tightAfter = /[A-Za-z0-9_\-]/u
+  function findCommand(text) {
+    const source = String(text || '')
+    const lower = source.toLowerCase()
+    const names = [...kernel.commands.keys()].map(String).sort((a, b) => b.length - a.length)
+    let best = null
+    for (const name of names) {
+      const needle = `/${name.toLowerCase()}`
+      let from = 0
+      while (from < source.length) {
+        const slash = lower.indexOf(needle, from)
+        if (slash < 0) break
+        const before = source[slash - 1]
+        const end = slash + needle.length
+        const after = source[end]
+        if (before && (tightBefore.test(before) || before === '/')) { from = slash + 1; continue }
+        if (after && tightAfter.test(after)) { from = slash + 1; continue }
+        let argsStart = end
+        while (argsStart < source.length && /\s/u.test(source[argsStart])) argsStart += 1
+        if (argsStart === end && after) {
+          while (argsStart < source.length && commandSeparators.test(source[argsStart])) argsStart += 1
+          while (argsStart < source.length && /\s/u.test(source[argsStart])) argsStart += 1
+        }
+        const argsText = source.slice(argsStart).trim()
+        const candidate = {
+          name: name.toLowerCase(),
+          args: argsText ? argsText.split(/\s+/u) : [],
+          argsText,
+          text: `/${name}${argsText ? ` ${argsText}` : ''}`,
+          index: slash,
+        }
+        if (!best || candidate.index < best.index) best = candidate
+        break
+      }
+    }
+    return best
+  }
+  const dispatchCommand = async (ev, match) => {
+    const def = kernel.commands.get(match.name)
+    if (!def) return false
+    ev._scratch ||= Object.create(null)
+    ev._scratch.command = match
+    ev._scratch.commandSourceText = String(ev.text || '')
+    // 统一给现有 handler 一个标准的 `/命令 参数` 视图；这样插件不必各自解析自然前缀。
+    ev.text = match.text
+    ev.stopReason = '' // 清掉唤醒阶段的「没被叫到」标记，由命令自己决定停不停
     const permission = def.permission ?? 'any'
     if (permission !== 'any' && (permission !== 'master' || ev.sender?.isMaster !== true)) {
       ev.stopped = true
-      ev.stopReason = `commands:${String(head).toLowerCase()}`
+      ev.stopReason = `commands:${match.name}`
       await deliver(ev.chatKey, permission === 'master' ? '🙅 这个命令只有主人能用' : '🙅 这个命令的权限配置无效，暂不可用')
-      return
+      return true
     }
-    await def.handler(ev, rest)
-  }, { order: 5, pluginId: 'kernel:commands' })
+    await def.handler(ev, match.args)
+    return true
+  }
+  // 一套识别、一个入口：只有本轮确实在叫本机器人（@、引用本机、唤醒词；私聊恒真）才识别命令，
+  // 命令出现在正文哪个位置都行（`/draw 一只猫`、`小助手，帮我 /draw 一只猫`）。
+  // 没被叫到的群消息不扫描，免得别人聊到「/draw 怎么用」就被当成命令执行。
+  pipeline.use('wake', async (ev) => {
+    if (ev.stopped || ev._scratch?.notice || !ev.wake) return
+    const match = findCommand(ev.text)
+    if (!match) return
+    await dispatchCommand(ev, match)
+  }, { order: 100, pluginId: 'kernel:commands' })
 
   /**
    * 拉群上文写进 `ev.historyBlock`；开启「上文图片入站」时顺带收集窗口里的图片
@@ -933,6 +997,23 @@ export async function apply(ctx, bundleConfig = {}) {
     if (block) ev.historyBlock = String(block).replace(/^\n+/, '')
   }
 
+  /** 聊天与命令共用引用反查；命令取不到引用时不静默重画。 */
+  async function attachQuotedMessage(ev, { required = false } = {}) {
+    if (!ev.replyToId || ev._scratch.quoteText) return
+    try {
+      const qMsg = await onebot.msgById(ev.replyToId)
+      if (!qMsg) throw new Error('被引用的消息读取失败，请重新发送图片后再试')
+      const parsed = extractText(qMsg.message ?? qMsg.raw_message ?? '', onebot.selfId)
+      const qSender = senderNameOf(qMsg.sender, qMsg.sender?.user_id ?? qMsg.user_id)
+      const imgTag = parsed.images?.length ? ` [被引图×${parsed.images.length}]` : ''
+      ev._scratch.quoteText = `[${qSender}(QQ:${qMsg.sender?.user_id ?? qMsg.user_id ?? '?'})]: ${parsed.text || '[媒体/富文本]'}${imgTag}`
+      if (parsed.images?.length) ev.images.push(...parsed.images)
+    } catch (e) {
+      if (required) throw e
+      // 普通聊天保持原有降级：引用反查失败不阻塞本轮。
+    }
+  }
+
   // ── 内置管线钩子 2：before-turn 补齐群聊增量上文、引用消息与多模态识图缩放 ──────────
   pipeline.use('before-turn', async (ev) => {
     if (ev.stopped || !ev.wake) return
@@ -946,18 +1027,7 @@ export async function apply(ctx, bundleConfig = {}) {
       } catch (e) { log.warn(`拉取群上文失败: ${e.message}`) }
     }
     // 2. 引用消息正文与被引图反查（供 buildPromptText 的 quoteText 与识图使用）
-    if (ev.replyToId && !ev._scratch.quoteText) {
-      try {
-        const qMsg = await onebot.msgById(ev.replyToId)
-        if (qMsg) {
-          const parsed = extractText(qMsg.message ?? qMsg.raw_message ?? '', onebot.selfId)
-          const qSender = senderNameOf(qMsg.sender, qMsg.sender?.user_id ?? qMsg.user_id)
-          const imgTag = parsed.images?.length ? ` [被引图×${parsed.images.length}]` : ''
-          ev._scratch.quoteText = `[${qSender}(QQ:${qMsg.sender?.user_id ?? qMsg.user_id ?? '?'})]: ${parsed.text || '[媒体/富文本]'}${imgTag}`
-          if (parsed.images?.length) ev.images.push(...parsed.images)
-        }
-      } catch { /* 引用反查失败不阻塞本轮 */ }
-    }
+    await attachQuotedMessage(ev)
     // 2.5 合并转发：正文要在这一步再取一次（get_forward_msg）。
     // 只在**这条消息真要进模型**（ev.wake 已有）时取，避免给每条消息都打接口。
     //
@@ -1058,8 +1128,8 @@ export async function apply(ctx, bundleConfig = {}) {
     return { part: { mediaType, data: shrunk.toString('base64'), name: 'qq-image' }, path: tmpPath, bytes: shrunk.length }
   }
 
-  /** 合批完成后唯一读图入口：每个消息快照独立处理，已加载消息不会挡住未加载尾图。 */
-  async function loadEventImages(ev) {
+  /** 聊天与命令唯一读图入口；required 模式不允许漏图后继续生成。 */
+  async function loadEventImages(ev, { required = false } = {}) {
     const sources = Array.isArray(ev._scratch?.mergedImageEvents) ? ev._scratch.mergedImageEvents : [ev]
     const contextImages = Array.isArray(ev._scratch?.contextImages) ? ev._scratch.contextImages : []
     const parts = []
@@ -1097,11 +1167,20 @@ export async function apply(ctx, bundleConfig = {}) {
         if (key) seenSources.add(key)
         try {
           const buf = await readIncomingImageBytes(im, limits)
-          if (!buf) continue
+          if (!buf) {
+            if (required) throw new Error('参考图片读取失败，请重新发送图片后再试')
+            continue
+          }
           const made = await imagePartFromBytes(buf)
-          if (!made) return
+          if (!made) {
+            if (required) throw new Error('参考图片处理已中止')
+            return
+          }
           append(made.part, made.path, source)
-        } catch (e) { log.warn(`入站图片处理失败: ${e.message}`) }
+        } catch (e) {
+          if (required) throw e
+          log.warn(`入站图片处理失败: ${e.message}`)
+        }
       }
     }
     // 群聊上文图：只在配置开启时由 before-turn 写入 contextImages；小图档（长边≤768）省 token。
@@ -1185,15 +1264,10 @@ export async function apply(ctx, bundleConfig = {}) {
     log.info(`已注册 ${kernel.toolDefs.size} 个原生工具（前缀 ${prefix}）`)
   })
 
-  // ── 轮次上下文：绑定到 DSH 的 turn/start → turn/end ─────────
-  // ⚠️ `sessionController.prompt()` 只是 **admission**（内部是 agent.followup），模型真正
-  //    开始跑是之后的事。所以：
-  //    · prompt 提交后先放 pendingTurns（等 turn/start）；
-  //    · turn/start 才把这一轮挂到 turnBySession / activeTurns（工具执行时按它认轮）；
-  //    · turn/end 才清上下文，出站始终使用本轮触发消息和到达计数。
-  //    以前在 runTurn.finally（admission 时）就 pop 锚/清映射，回复发出时只能猜"最后一轮"，
-  //    这正是引用引错人的根因。
-  // 上下文由真实 turn/end 释放；耗时长不代表回合已经结束。
+  // ── 轮次上下文：回合边界与输入身份分开 ───────────────────────
+  // prompt 只是 admission；turn/start 没有输入身份，绝不能 shift QQ 队首。
+  // 每次提交预先登记 requestId，只有真实 user/message.source.rpcId 才绑定。
+  // GUI / 后台 / 被取消的输入不会消耗另一条 QQ pending；每个 start 清旧上下文。
   const holdTurnSession = (sessionId, turnCtx) => {
     if (sessionId) kernel.turnBySession.set(String(sessionId), turnCtx)
   }
@@ -1201,6 +1275,7 @@ export async function apply(ctx, bundleConfig = {}) {
 
   // ── DSH 回合与上下文的绑定 ──────────────────────────────────
   const boundTurnHooks = new Set()
+  const runningTurnNumbers = new Map() // sessionId → 当前 data.turn（不是 QQ 队列位置）
   const pushPendingTurn = (sessionId, turnCtx) => {
     const key = String(sessionId || '')
     if (!key) return
@@ -1222,34 +1297,61 @@ export async function apply(ctx, bundleConfig = {}) {
     }
     return false
   }
+  const inputRequestId = (message) => message?.source?.kind === 'user'
+    && typeof message.source.rpcId === 'string' ? message.source.rpcId : null
   function bindTurnHooks(sessionId) {
     const key = String(sessionId || '')
     if (!key || boundTurnHooks.has(key)) return
     boundTurnHooks.add(key)
-    dsh.onTurnStart(key, () => startPendingTurn(key))
-    dsh.onTurnEnd(key, () => finishRunningTurn(key))
+    dsh.onTurnStart(key, (event) => {
+      clearRunningTurn(key)
+      // 无合法 turn 的事件不能建立输入归属；不做生产 FIFO 兼容。
+      runningTurnNumbers.delete(key)
+      if (Number.isSafeInteger(event?.data?.turn)) runningTurnNumbers.set(key, event.data.turn)
+    })
+    dsh.onInput(key, (event) => bindRunningInput(key, event.data))
+    dsh.onQueueDiscard(key, (message) => {
+      const requestId = inputRequestId(message)
+      if (!requestId) return
+      const turnCtx = kernel.pendingTurns.get(key)?.find((t) => t.requestId === requestId)
+      if (!turnCtx) return
+      removePendingTurn(key, turnCtx)
+      log.debug(`inbox/discarded 清理 ${key} → ${turnCtx.chatKey}#${turnCtx.triggerMsgId ?? '-'}`)
+    })
+    dsh.onTurnEnd(key, (event) => {
+      // 晚到/重复的旧 end 不能清掉新回合。
+      if (!runningTurnNumbers.has(key) || event?.data?.turn !== runningTurnNumbers.get(key)) return
+      clearRunningTurn(key)
+      runningTurnNumbers.delete(key)
+    })
   }
-  function startPendingTurn(sessionId) {
+  function bindRunningInput(sessionId, message) {
     const key = String(sessionId || '')
-    const q = kernel.pendingTurns.get(key)
-    const turnCtx = q?.shift()
-    if (q && !q.length) kernel.pendingTurns.delete(key)
+    if (!runningTurnNumbers.has(key)) return
+    const requestId = inputRequestId(message)
+    // 系统 runtime-context / 用户提问回复等非 user 来源不覆盖已绑定输入。
+    if (message?.source?.kind !== 'user') return
+    const turnCtx = requestId ? kernel.pendingTurns.get(key)?.find((t) => t.requestId === requestId) : null
     if (!turnCtx) {
-      log.debug(`turn/start 没有待启动的 QQ 回合 (${key})`)
+      // GUI 的真实 user/message 不得继承本轮此前输入的 QQ 引用上下文。
+      clearRunningTurn(key)
       return
     }
+    removePendingTurn(key, turnCtx)
+    clearRunningTurn(key)
     turnCtx._turnStarted = true
+    turnCtx.dshTurn = runningTurnNumbers.get(key)
     holdTurnSession(key, turnCtx)
     holdActiveTurn(turnCtx.chatKey, turnCtx)
-    log.debug(`turn/start 绑定 ${key} → ${turnCtx.chatKey}#${turnCtx.triggerMsgId ?? '-'}`)
+    log.debug(`user/message 绑定 ${key}:${turnCtx.dshTurn} → ${turnCtx.chatKey}#${turnCtx.triggerMsgId ?? '-'}`)
   }
-  function finishRunningTurn(sessionId) {
+  function clearRunningTurn(sessionId) {
     const key = String(sessionId || '')
     const turnCtx = kernel.turnBySession.get(key) || null
     if (turnCtx) {
-      if (kernel.turnBySession.get(key) === turnCtx) kernel.turnBySession.delete(key)
+      kernel.turnBySession.delete(key)
       if (kernel.activeTurns.get(turnCtx.chatKey) === turnCtx) kernel.activeTurns.delete(turnCtx.chatKey)
-      log.debug(`turn/end 清理 ${key} → ${turnCtx.chatKey}#${turnCtx.triggerMsgId ?? '-'}`)
+      log.debug(`回合上下文清理 ${key} → ${turnCtx.chatKey}#${turnCtx.triggerMsgId ?? '-'}`)
     }
   }
 
@@ -1319,10 +1421,11 @@ export async function apply(ctx, bundleConfig = {}) {
         if (ev.isGroup && isAutonomousKind(ev.wake.kind) && !await checkGroupProactive(ev)) return false
         if (quietBlocksTurn(turnCtx)) return false
         turnCtx.sessionId = sid
+        turnCtx.requestId = randomUUID()
         turnCtx.promptText = makePrompt(sid)
         bindTurnHooks(sid)
         pushPendingTurn(sid, turnCtx)
-        await dsh.prompt(sid, turnCtx.promptText, ev.imageParts)
+        await dsh.prompt(sid, turnCtx.promptText, ev.imageParts, turnCtx.requestId)
         return true
       }
       try {
@@ -1353,7 +1456,7 @@ export async function apply(ctx, bundleConfig = {}) {
       else if (!disposed) await deliver(ev.chatKey, '⚠️ 暂时无法处理这条消息，请稍后再试。', { turnCtx }).catch(() => {})
     }
     // ⚠️ 不能在 finally 里 pop 锚/清上下文：prompt admission 时模型还没跑，
-    //    真正的清理在 turn/end 回调（finishRunningTurn）。
+    //    真正的清理在 turn/end 回调（clearRunningTurn）。
   }
 
   // ── 主动接话：没入站也能起一轮候选（走正规管线语义，出站不 @ 不引用由 decorate 钩子硬挡） ──
@@ -1798,6 +1901,7 @@ export async function apply(ctx, bundleConfig = {}) {
     kernel.activeTurns.clear()
     kernel.turnBySession.clear()
     kernel.pendingTurns.clear()
+    runningTurnNumbers.clear()
     boundTurnHooks.clear()
     log.info('已卸载')
   })

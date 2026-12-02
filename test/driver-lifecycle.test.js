@@ -43,7 +43,7 @@ function fixture(t, overrides = {}) {
     assert.equal(path.dirname(dir), os.tmpdir())
     fs.rmSync(dir, { recursive: true, force: true })
   })
-  const end = (reason = 'completed') => listeners.get('session/event')?.({ id: 'isolated-fixture' }, { type: 'turn/end', reason })
+  const end = (reason = 'completed') => listeners.get('session/event')?.({ id: 'isolated-fixture' }, { type: 'turn/end', data: { turn: 1, reason } })
   return { driver, controller, calls, maintSessionIds, listeners, end, ctx }
 }
 

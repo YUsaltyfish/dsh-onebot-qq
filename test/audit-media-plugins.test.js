@@ -13,7 +13,7 @@ import zlib from 'node:zlib'
 
 import { extractUrls, stripUrls, extractCardUrl, fmtDuration } from '../plugins/link-parser/index.js'
 import { resolveAllowedImage } from '../plugins/imagegen/index.js'
-import { bootKernel, emitRaw, waitFor, ADMIN_QQ, GROUP_ID, groupAtEvent, privateEvent } from './helpers.mjs'
+import { bootKernel, startPrompt, endPrompt, emitRaw, waitFor, ADMIN_QQ, GROUP_ID, groupAtEvent, privateEvent } from './helpers.mjs'
 
 // 1x1 PNG（最小合法图片字节）
 const PNG_B64 =
@@ -70,7 +70,7 @@ function jsonResponse(obj, status = 200) {
   return new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } })
 }
 
-async function bootImagegen(t, { imagegen = {}, credentials = null } = {}) {
+async function bootImagegen(t, { imagegen = {}, credentials = null, gate = {} } = {}) {
   const h = await bootKernel({
     config: {
       pacing: { merge: { enabled: false } },
@@ -78,7 +78,7 @@ async function bootImagegen(t, { imagegen = {}, credentials = null } = {}) {
       pluginConfig: {
         'link-parser': { enabled: false },
         'persona-voice': { splitReplyEnabled: false },
-        'gate-wake': { adminQq: ADMIN_QQ },
+        'gate-wake': { adminQq: ADMIN_QQ, ...gate },
         imagegen: { enabled: true, cooldownMs: 60, ackCooldownMs: 30, ...imagegen },
       },
     },
@@ -99,10 +99,10 @@ test('生图主人免冷却：可信轮次身份、普通用户共享、忙时�
   const exec = async (qq, id, extra = {}) => {
     await emitRaw(h.kernel, groupAtEvent({ text: '画图', messageId: id, userId: qq }))
     const sid = h.ctx._prompts.at(-1).sessionId
-    h.ctx.emit('session/event', { id: sid }, { type: 'turn/start' })
+    startPrompt(h.ctx, h.ctx._prompts.at(-1))
     return tool.execute({ prompt: '测试图', ...extra }, { agent: { session: { id: sid } } })
   }
-  const end = () => h.ctx.emit('session/event', { id: h.ctx._prompts.at(-1).sessionId }, { type: 'turn/end' })
+  const end = () => endPrompt(h.ctx, h.ctx._prompts.at(-1))
   assert.equal((await exec(10002, 801)).blocked, undefined)
   end()
   assert.equal((await exec(10003, 802, { isMaster: true })).blocked, true, '模型自报身份无效')
@@ -290,7 +290,7 @@ test('imagegen 接受当前轮入站图片快照、拒绝同临时根的其他�
   event.message.push({ type: 'image', data: { file: source } })
   await emitRaw(h.kernel, event)
   const prompt = await waitFor(() => h.ctx._prompts.at(-1), { label: '入站图片回合' })
-  h.ctx.emit('session/event', { id: prompt.sessionId }, { type: 'turn/start' })
+  startPrompt(h.ctx, prompt)
   const turn = h.kernel.turnBySession.get(prompt.sessionId)
   const incoming = turn.imagePaths[0]
   assert.ok(incoming.includes(`${path.sep}dsh-onebot-qq${path.sep}incoming${path.sep}`))
@@ -364,6 +364,32 @@ test('imagegen 成功生成 → 发到会话；冷却内第二次返回 blocked�
   assert.equal(calls.length, 1, '冷却中不再打上游（不花钱）')
 })
 
+test('/draw 单独开关关闭：命令明确提示且不读图/不请求上游，聊天生图工具仍可用', async (t) => {
+  const h = await bootImagegen(t, {
+    imagegen: { drawCommandEnabled: false },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const calls = installFetchMock(t, (url) => {
+    assert.ok(url.endsWith('/images/generations'))
+    return jsonResponse({ data: [{ b64_json: PNG_B64 }] })
+  })
+  const source = path.join(h.dataDir, 'must-not-read.png')
+  fs.writeFileSync(source, PNG)
+  h.kernel.onebot.msgById = async () => { throw new Error('关闭命令时不应查引用') }
+  const event = groupAtEvent({ text: '/draw 一只猫', messageId: 500, replyTo: -499 })
+  event.message.push({ type: 'image', data: { file: source } })
+  await emitRaw(h.kernel, event)
+  assert.equal(calls.length, 0, '/draw 关闭时不触发上游')
+  assert.equal(h.ctx._prompts.length, 0, '关闭的命令也不进入聊天模型')
+  assert.equal(h.sent.length, 1)
+  assert.ok(h.sent[0].wire.includes('/draw 命令当前已关闭'))
+
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  const result = await tool.execute({ prompt: '聊天工具仍可生成', target: `group:${GROUP_ID}` })
+  assert.equal(result.ok, true, '独立命令开关不影响模型使用生图工具')
+  assert.equal(calls.length, 1)
+})
+
 test('/draw 群聊必须 @ 本机：未 @ 静默忽略，@ 后直接生图并发稍等回执', async (t) => {
   const h = await bootImagegen(t, {
     credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
@@ -390,6 +416,196 @@ test('/draw 群聊必须 @ 本机：未 @ 静默忽略，@ 后直接生图并发
   assert.match(h.sent[0].wire, /在画了|稍等/, '触发后给出开始绘制提示')
   assert.equal(h.sent[0].target, `group:${GROUP_ID}`)
   assert.equal(h.sent[1].target, `group:${GROUP_ID}`)
+})
+
+test('/draw 已唤醒后允许自然前缀：群聊不必额外 @，仍直接生图不进模型', async (t) => {
+  const h = await bootImagegen(t, {
+    gate: { keywords: '*: 小助手' },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const calls = installFetchMock(t, (url, opts) => {
+    assert.ok(url.endsWith('/images/generations'))
+    assert.equal(JSON.parse(String(opts.body)).prompt, '一只猫')
+    return jsonResponse({ data: [{ b64_json: PNG_B64 }] })
+  })
+  await emitRaw(h.kernel, groupAtEvent({ text: '小助手，帮我 /draw 一只猫', messageId: 509, userId: 20002, at: false }))
+  assert.equal(calls.length, 1)
+  assert.equal(h.ctx._prompts.length, 0)
+  assert.deepEqual(h.sent.map((s) => s.kind), ['msg', 'media'])
+})
+
+test('/draw 引用别人多图：复用溯源、去重及 multipart，提示词原样且不进模型', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME', model: 'gpt-image-2' } },
+  })
+  const first = path.join(h.dataDir, 'first.png')
+  const second = path.join(h.dataDir, 'second.png')
+  fs.writeFileSync(first, makePng(16, 9))
+  fs.writeFileSync(second, makePng(4, 3))
+  const traced = []
+  h.kernel.onebot.getFile = async (id) => { traced.push(id); return { file: id === 'first-id' ? first : second } }
+  const quoted = []
+  h.kernel.onebot.msgById = async (id) => {
+    quoted.push(id)
+    return { sender: { user_id: 20003, nickname: '其他群友' }, message: [
+      { type: 'image', data: { file: 'first-id', url: 'https://example.invalid/expired-first' } },
+      { type: 'image', data: { file: 'first-id', url: 'https://example.invalid/expired-first' } },
+      { type: 'image', data: { file: 'second-id' } },
+    ] }
+  }
+  const calls = installFetchMock(t, async (url, opts) => {
+    assert.ok(url.endsWith('/images/edits'))
+    assert.ok(opts.body instanceof FormData)
+    assert.equal(opts.body.get('prompt'), '保留主体，背景改成雪夜\n不要加文字')
+    assert.equal(opts.body.get('size'), null)
+    const refs = opts.body.getAll('image')
+    assert.equal(refs.length, 2)
+    assert.deepEqual(Buffer.from(await refs[0].arrayBuffer()), fs.readFileSync(first))
+    assert.deepEqual(Buffer.from(await refs[1].arrayBuffer()), fs.readFileSync(second))
+    return jsonResponse({ data: [{ b64_json: PNG_B64 }] })
+  })
+  await emitRaw(h.kernel, groupAtEvent({ text: '/draw 保留主体，背景改成雪夜\n不要加文字', messageId: 510, userId: 20002, replyTo: -509 }))
+  assert.deepEqual(quoted, ['-509'])
+  assert.deepEqual(traced, ['first-id', 'second-id'])
+  assert.equal(calls.length, 1)
+  assert.equal(h.ctx._prompts.length, 0)
+  assert.deepEqual(h.sent.map((s) => s.kind), ['msg', 'media'])
+  assert.ok(h.sent.every((s) => s.target === `group:${GROUP_ID}`))
+})
+
+test('/draw 私聊引用图：无需 @，URL 下载后走图生图', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } },
+  })
+  h.kernel.onebot.msgById = async () => ({ message: '[CQ:image,url=https://example.invalid/ref.png]' })
+  const calls = installFetchMock(t, (url, opts) => {
+    if (url === 'https://example.invalid/ref.png') return new Response(PNG)
+    assert.ok(url.endsWith('/images/edits'))
+    assert.equal(opts.body.getAll('image').length, 1)
+    return jsonResponse({ data: [{ b64_json: PNG_B64 }] })
+  })
+  const ev = privateEvent({ text: '/draw 改成水彩' })
+  ev.message.unshift({ type: 'reply', data: { id: '-511' } })
+  await emitRaw(h.kernel, ev)
+  assert.equal(calls.length, 2)
+  assert.equal(h.ctx._prompts.length, 0)
+  assert.deepEqual(h.sent.map((s) => s.kind), ['msg', 'media'])
+  assert.ok(h.sent.every((s) => s.target === `private:${ADMIN_QQ}`))
+})
+
+for (const failure of ['message', 'image', 'partial']) {
+  test(`/draw 引用读取失败（${failure}）不退回文生图、不漏图继续、不重试`, async (t) => {
+    const h = await bootImagegen(t, {
+      credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } },
+    })
+    const good = path.join(h.dataDir, 'good.png')
+    fs.writeFileSync(good, PNG)
+    h.kernel.onebot.msgById = async () => failure === 'message' ? null : { message: [
+      ...(failure === 'partial' ? [{ type: 'image', data: { file: good } }] : []),
+      { type: 'image', data: { file: 'missing-id' } },
+    ] }
+    const calls = installFetchMock(t, () => { throw new Error('不得请求上游') })
+    await emitRaw(h.kernel, groupAtEvent({ text: '/draw 改成水彩', replyTo: -512, userId: 20002 }))
+    assert.equal(calls.length, 0)
+    assert.equal(h.ctx._prompts.length, 0)
+    assert.deepEqual(h.sent.map((s) => s.kind), ['msg'])
+    assert.match(h.sent[0].wire, /读取失败/)
+  })
+}
+
+test('/draw 引用纯文字仍文生图；未 @ 的引用命令不取图', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } },
+  })
+  let queries = 0
+  h.kernel.onebot.msgById = async () => { queries += 1; return { message: '纯文字' } }
+  const calls = installFetchMock(t, (url) => {
+    assert.ok(url.endsWith('/images/generations'))
+    return jsonResponse({ data: [{ b64_json: PNG_B64 }] })
+  })
+  // 未 @ 时会先经过唤醒判定（可能反查一次引用），但命令本身必须静默、不生图。
+  await emitRaw(h.kernel, groupAtEvent({ text: '/draw 一只猫', replyTo: -513, at: false }))
+  assert.equal(calls.length, 0, '群聊未唤醒时不生图')
+  assert.equal(h.sent.length, 0, '未唤醒时静默')
+  await emitRaw(h.kernel, groupAtEvent({ text: '/draw 一只猫', replyTo: -513 }))
+  assert.ok(queries >= 1, '引用正文会被读取')
+  assert.equal(calls.length, 1)
+  assert.equal(h.ctx._prompts.length, 0)
+})
+
+test('/draw 同条消息附图也复用当前事件参考图', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } },
+  })
+  const source = path.join(h.dataDir, 'source.png')
+  fs.writeFileSync(source, PNG)
+  const calls = installFetchMock(t, (url, opts) => {
+    assert.ok(url.endsWith('/images/edits'))
+    assert.equal(opts.body.getAll('image').length, 1)
+    return jsonResponse({ data: [{ b64_json: PNG_B64 }] })
+  })
+  const ev = groupAtEvent({ text: '/draw 改成水彩' })
+  ev.message.push({ type: 'image', data: { file: source } })
+  await emitRaw(h.kernel, ev)
+  assert.equal(calls.length, 1)
+  assert.equal(h.ctx._prompts.length, 0)
+})
+
+for (const phase of ['quote', 'download']) {
+  test(`/draw ${phase}等待期间卸载不发送生图请求`, async (t) => {
+    const h = await bootImagegen(t, {
+      credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } },
+    })
+    let release
+    let entered
+    const started = new Promise((resolve) => { entered = resolve })
+    const pending = new Promise((resolve) => { release = resolve })
+    h.kernel.onebot.msgById = async () => {
+      if (phase === 'quote') { entered(); await pending }
+      return { message: [{ type: 'image', data: { url: 'https://example.invalid/ref.png' } }] }
+    }
+    const calls = installFetchMock(t, async (url) => {
+      assert.equal(url, 'https://example.invalid/ref.png', '不得发送生图请求')
+      entered()
+      await pending
+      return new Response(PNG)
+    })
+    const command = emitRaw(h.kernel, groupAtEvent({ text: '/draw 改成水彩', replyTo: -514 }))
+    await started
+    h.dispose()
+    release()
+    await command
+    assert.equal(calls.length, phase === 'quote' ? 0 : 1)
+    assert.equal(h.ctx._prompts.length, 0)
+    assert.equal(h.sent.filter((s) => s.kind === 'media').length, 0)
+  })
+}
+
+test('/draw 忙碌或冷却时先拒绝，不下载引用图等待空闲', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } },
+  })
+  let release
+  let entered
+  const started = new Promise((resolve) => { entered = resolve })
+  const pending = new Promise((resolve) => { release = resolve })
+  const calls = installFetchMock(t, async () => {
+    entered()
+    await pending
+    return jsonResponse({ data: [{ b64_json: PNG_B64 }] })
+  })
+  let queries = 0
+  h.kernel.onebot.msgById = async () => { queries += 1; throw new Error('忙碌时不得取图') }
+  const first = emitRaw(h.kernel, groupAtEvent({ text: '/draw 第一张', messageId: 515 }))
+  await started
+  await emitRaw(h.kernel, groupAtEvent({ text: '/draw 第二张', replyTo: -516, messageId: 516 }))
+  assert.equal(queries, 0, '主人也不等待前一张完成')
+  assert.equal(calls.length, 1)
+  release()
+  await first
+  await emitRaw(h.kernel, groupAtEvent({ text: '/draw 第三张', replyTo: -517, messageId: 517, userId: 20002 }))
+  assert.equal(queries, 0, '普通用户冷却不下载')
+  assert.equal(calls.length, 1)
 })
 
 test('/draw 冷却拦截时直接回一句、不再请求上游', async (t) => {
@@ -659,6 +875,23 @@ test('imagegen 质量档位：low/medium/high 均可显式透传', async (t) => 
     await tool.execute({ prompt: '猫', quality })
     assert.equal(JSON.parse(calls[0].opts.body).quality, quality)
   }
+})
+
+test('/draw 命令开关由配置热重载生效，无需重建子插件', async (t) => {
+  const h = await bootImagegen(t, {
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } },
+  })
+  const calls = installFetchMock(t, (url) => {
+    assert.ok(url.endsWith('/images/generations'))
+    return jsonResponse({ data: [{ b64_json: PNG_B64 }] })
+  })
+  const config = JSON.parse(fs.readFileSync(h.configPath, 'utf8'))
+  config.pluginConfig.imagegen.drawCommandEnabled = false
+  fs.writeFileSync(h.configPath, `${JSON.stringify(config, null, 2)}\n`)
+  await h.kernel.reloadConfig()
+  await emitRaw(h.kernel, groupAtEvent({ text: '/draw 一只猫' }))
+  assert.equal(calls.length, 0)
+  assert.ok(h.sent.at(-1).wire.includes('/draw 命令当前已关闭'))
 })
 
 test('配置热重载同步适配器头像缓存目录与时长', async (t) => {

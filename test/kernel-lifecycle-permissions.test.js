@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { bootKernel, emitRaw, groupAtEvent, ADMIN_QQ, MEMBER_QQ, waitFor } from './helpers.mjs'
+import { bootKernel, startPrompt, emitRaw, groupAtEvent, ADMIN_QQ, MEMBER_QQ, waitFor } from './helpers.mjs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -65,7 +65,7 @@ test('建会话等待期间插话也计入本轮引用', async (t) => {
   resume()
   await incoming
   const sid = h.ctx._prompts[0].sessionId
-  h.ctx.emit('session/event', { id: sid }, { type: 'turn/start' })
+  startPrompt(h.ctx, h.ctx._prompts[0])
   assert.equal(h.kernel.state.get('group:20001').arrivalSequence, 2)
   assert.equal(h.kernel.turnBySession.get(sid).arrivalSequence, 1)
   await h.ctx._registeredTools.get('mcp__qq__send_message').execute({ target: 'group:20001', text: '回复' }, { agent: { session: { id: sid } } })

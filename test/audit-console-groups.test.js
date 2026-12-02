@@ -204,6 +204,13 @@ test('「生图」页 1:1：非说明控件全归 imagegen（凭据已从核心�
     if (k.endsWith('apiKey')) assert.equal(c.secret, true, 'API Key 应脱敏')
   }
   assert.equal(schema.controls.filter((c) => c.key === 'credentials.gptImage.apiKey').length, 1, '凭据控件不应重复')
+  const draw = schema.controls.find((c) => c.key === 'imagegen.drawCommandEnabled')
+  assert.ok(draw, '生图页应有 /draw 命令开关')
+  assert.equal(draw.plugin, 'imagegen')
+  assert.equal(draw.group, '生图')
+  assert.equal(draw.type, 'bool')
+  assert.equal(draw.default, true)
+  assert.match(draw.hint, /不影响聊天中由模型调用生图工具/)
 })
 
 test('表情包页：有「收表情（会写索引）」开关（默认关）+ 实时数量说明', async (t) => {

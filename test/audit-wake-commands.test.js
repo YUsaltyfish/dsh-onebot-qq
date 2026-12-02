@@ -370,19 +370,58 @@ test('WAKE-RECALL 只撤本机自己的话，且只认「撤回」：引用别�
 // 命令
 // ─────────────────────────────────────────────────────────────────────────────
 
-test('CMD-1 /help：任意人可用，从命令表动态生成，零 token', async (t) => {
+test('CMD-1 /help：任意人可用，从命令表动态生成，零 token（群聊需先被叫到）', async (t) => {
   const h = await boot(t)
-  await emitRaw(h.kernel, memberGroupEvent('/help', { id: 30 }))
+  await emitRaw(h.kernel, groupAtEvent({ text: '/help', messageId: 30, userId: MEMBER_QQ }))
   await waitFor(() => h.sent.length === 1, { label: '/help 回复' })
   const text = h.sent[0].wire
   for (const cmd of ['/status', '/reset', '/cancel', '/history']) assert.ok(text.includes(cmd), `应列出 ${cmd}`)
   assert.equal(h.ctx._prompts.length, 0, '/help 不进模型')
+
+  // 群聊没被叫到：命令行也不执行（统一要求唤醒）
+  await emitRaw(h.kernel, memberGroupEvent('/help', { id: 300 }))
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(h.sent.length, 1, '未唤醒的群聊 /help 不响应')
+  assert.equal(h.tap.last().stopReason, 'gate-wake:not-woken')
+})
+
+test('CMD-1b 已唤醒后自然识别命令：前缀不必严格，未唤醒仍不扫描', async (t) => {
+  const h = await boot(t)
+  await emitRaw(h.kernel, groupAtEvent({ text: '帮我看看 /help，谢谢', messageId: 301, userId: MEMBER_QQ, at: true }))
+  await waitFor(() => h.sent.length === 1, { label: '自然前缀 /help 回复' })
+  assert.ok(h.sent[0].wire.includes('/status'), '自然前缀命令仍走动态帮助')
+  assert.equal(h.ctx._prompts.length, 0, '自然命令不进模型')
+  assert.equal(h.tap.last().stopReason, 'commands:help')
+
+  await emitRaw(h.kernel, memberGroupEvent('群里有人讨论 /help 的用法', { id: 302, qq: MEMBER_QQ }))
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(h.sent.length, 1, '未唤醒时不扫描正文中的命令')
+  assert.equal(h.ctx._prompts.length, 0, '未唤醒的命令讨论不进模型')
+  assert.equal(h.tap.last().stopReason, 'gate-wake:not-woken')
+})
+
+test('CMD-1c 命令边界：中文可直接贴，URL / 路径里的命令不误触', async (t) => {
+  const h = await boot(t, { gate: { keywords: '*: 小助手' } })
+  // 中文紧贴唤醒词（线上真实写法）
+  await emitRaw(h.kernel, memberGroupEvent('小助手/help', { id: 303, qq: MEMBER_QQ }))
+  await waitFor(() => h.sent.length === 1, { label: '中文紧贴 /help 回复' })
+  assert.ok(h.sent[0].wire.includes('/status'))
+  assert.equal(h.ctx._prompts.length, 0)
+  assert.equal(h.tap.last().stopReason, 'commands:help')
+
+  // URL / 路径里的同名片段不算命令：不触发命令、不发回执
+  for (const [i, text] of ['小助手 https://example.com/help', '小助手 file/help'].entries()) {
+    await emitRaw(h.kernel, memberGroupEvent(text, { id: 305 + i, qq: MEMBER_QQ }))
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.notEqual(h.tap.last().stopReason, 'commands:help', `不应误触命令：${text}`)
+    assert.equal(h.sent.length, 1, `不应有命令回执：${text}`)
+  }
 })
 
 test('CMD-2 非主人调用主人命令一律被拒', async (t) => {
   const h = await boot(t)
   for (const cmd of ['/status', '/reset', '/resetall confirm', '/cancel', '/quota']) {
-    await emitRaw(h.kernel, memberGroupEvent(cmd, { id: 31 }))
+    await emitRaw(h.kernel, groupAtEvent({ text: cmd, messageId: 31, userId: MEMBER_QQ }))
   }
   await waitFor(() => h.sent.length >= 5, { label: '拒绝回执' })
   for (const s of h.sent) assert.ok(s.wire.includes('只有主人'), `应拒绝：${s.wire}`)

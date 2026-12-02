@@ -22,7 +22,7 @@ function fixture(t) {
   },
   async modelCatalog() { return { groups: [{ id: route.provider, models: [{ id: route.model }] }], failures: [], default: deploymentDefault, routableProviders: [route.provider] } },
   async selectModel() { throw new Error('FORBIDDEN: would save deployment default') },
-  async prompt(req) { calls.prompt.push({ ...req, selected: sessions.get(req.sessionId).model.current() }); listeners.get('session/event')?.({ id: req.sessionId }, { type: 'turn/end', reason: 'completed' }) },
+  async prompt(req) { calls.prompt.push({ ...req, selected: sessions.get(req.sessionId).model.current() }); listeners.get('session/event')?.({ id: req.sessionId }, { type: 'turn/end', data: { turn: 1, reason: 'completed' } }) },
   async inspect() { return { events: [] } }, async cancel() {},
  }
  const ctx = { sessionController: controller, get: (key) => ({ agents, llm, workspaceRegistry: registry })[key], on(name, fn) { listeners.set(name, fn); return () => listeners.delete(name) } }
@@ -129,11 +129,11 @@ test('installed events API returns exact isolated session assistant output and n
   return { records: [
    { type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'old synthetic reply' }] } } } },
    { type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'thinking', text: 'not output' }, { type: 'text', text: 'probe route OK' }] } } } },
-   { type: 'event', event: { type: 'turn/end', data: { reason: 'completed' } } },
+   { type: 'event', event: { type: 'turn/end', data: { turn: 1, reason: 'completed' } } },
   ] }
  }
  h.controller.inspect = async () => { throw new Error('must not call obsolete inspect') }
- h.controller.prompt = async (req) => h.listeners.get('session/event')({ id: req.sessionId }, { type: 'turn/end', data: { reason: 'completed' } })
+ h.controller.prompt = async (req) => h.listeners.get('session/event')({ id: req.sessionId }, { type: 'turn/end', data: { turn: 1, reason: 'completed' } })
  const result = await h.driver.runIsolatedTask({ prompt: 'synthetic exact address probe', modelSelection: route })
  assert.equal(result.text, 'probe route OK')
  assert.equal(result.ok, true)
@@ -144,7 +144,7 @@ test('native structured turn-end failure reason retains diagnostic details', asy
  const h = fixture(t)
  const reason = { kind: 'error', error: { code: 'provider-failure', message: 'synthetic provider rejected request' } }
  h.controller.events = async () => ({ records: [] })
- h.controller.prompt = async (req) => h.listeners.get('session/event')({ id: req.sessionId }, { type: 'turn/end', data: { reason } })
+ h.controller.prompt = async (req) => h.listeners.get('session/event')({ id: req.sessionId }, { type: 'turn/end', data: { turn: 1, reason } })
  const result = await h.driver.runIsolatedTask({ prompt: 'synthetic failure diagnostics', modelSelection: route })
  assert.equal(result.ok, false)
  assert.deepEqual(JSON.parse(result.reason), reason)

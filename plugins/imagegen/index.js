@@ -510,6 +510,7 @@ export default {
       hint: '保存后只回显占位符；环境变量 QQ_IMAGEGEN_API_KEY 优先于这个输入框。',
     },
     enabled: { type: 'bool', default: true, group: '生图', label: '生图', hint: '开：群里叫它画图时调用生图模型出图并发出来；关：完全不出图。' },
+    drawCommandEnabled: { type: 'bool', default: true, group: '生图', label: '/draw 命令', hint: '开：允许通过 /draw 直接生成或改图；关：禁用 /draw 命令，但不影响聊天中由模型调用生图工具。' },
     cooldownMs: { type: 'int', unit: '秒', scale: 1000, default: 60, group: '生图', label: '全局冷却', hint: '普通用户两次生图之间至少隔多久（所有群共用）；主人发起的生图免冷却，但仍不能同时生成多张。' },
     ackCooldownMs: { type: 'int', unit: '秒', scale: 1000, default: 30, group: '生图', label: '「在画了」冷却', hint: '普通生图工具同一会话几秒内只说一次；/draw 每次实际开始生图时都会提示。' },
     timeoutMs: { type: 'int', unit: '秒', scale: 1000, default: 240, group: '生图', label: '生图超时', hint: '单次生图最多等多久；超时就放弃并回一句失败说明。' },
@@ -787,7 +788,20 @@ export default {
       },
     }
 
-    async function executeImage(args = {}, { fromCommand = false, masterBypass = false } = {}) {
+    function blockedImageResult(genTarget, { fromCommand = false, masterBypass = false } = {}) {
+      if (!generating && (masterBypass || !inCooldown())) return null
+      const left = Math.max(0, cdMs() - (Date.now() - lastGenAt))
+      const suggestedText = pick('imagegenBusy', 'imageBusy') || FALLBACK_BUSY
+      log.info(`[生图] ${generating ? '生成中' : `冷却中(还剩 ${Math.ceil(left / 1000)}s)`}: 本次不生成不入队${fromCommand ? ', 命令直接回话' : ', 交模型自己回'} (${genTarget || '无 target'})`)
+      return {
+        ok: true, blocked: true, replied: false, cooldownMs: cdMs(), retryAfterMs: left, suggestedText,
+        note: (generating ? '上一张图仍在生成：' : `画图冷却中（还剩约 ${Math.ceil(left / 1000)} 秒）：`) + '本次**没生成、没入队**，本插件**没有**替你回话。'
+          + '请**自己**用 mcp__qq__send_message 回一句（口吻参考 suggestedText，一两句、别解释机制），然后结束本轮；'
+          + '**不要**再调 generate_image，也不要重试。',
+      }
+    }
+
+    async function executeImage(args = {}, { fromCommand = false, masterBypass = false, commandImagePaths = [] } = {}) {
         if (!cfg.enabled) throw new Error('生图功能未启用 (imagegen.enabled=false)')
         const prompt = String(args.prompt ?? '').trim()
         if (!prompt) throw new Error('prompt 不能为空')
@@ -804,7 +818,7 @@ export default {
           return raw.split(/[\r\n,]+/)
         }
         const rawImgs = asRefList(args.image)
-        const turn = bot.currentTurn?.()
+        const turn = fromCommand ? null : bot.currentTurn?.()
         const refDirs = DEFAULT_SCOPES.map((scope) => IMG_SCOPES[scope].dir())
         const refLib = refNamesNow()
         const refs = []
@@ -813,7 +827,7 @@ export default {
             const real = resolveAllowedImage(item, refDirs, {
               dataDir: dataDirNow(),
               imagegenTmpDir: bot.core?.tmp?.dir?.('imagegen'),
-              turnImagePaths: turn?.imagePaths,
+              turnImagePaths: fromCommand ? commandImagePaths : turn?.imagePaths,
             })
             await assertImageFile(real)
             refs.push(real)
@@ -855,22 +869,8 @@ export default {
 
         // ① 全局冷却：被挡的**不生成、不排队、不代答**，只把「被挡 + 还剩多久 + 一句参考话」交回模型
         masterBypass = masterBypass || turn?.isMaster === true
-        if (generating || (!masterBypass && inCooldown())) {
-          const left = Math.max(0, cdMs() - (Date.now() - lastGenAt))
-          const suggestedText = pick('imagegenBusy', 'imageBusy') || FALLBACK_BUSY
-          log.info(`[生图] ${generating ? '生成中' : `冷却中(还剩 ${Math.ceil(left / 1000)}s)`}: 本次不生成不入队${fromCommand ? ', 命令直接回话' : ', 交模型自己回'} (${genTarget || '无 target'})`)
-          return {
-            ok: true,
-            blocked: true,
-            replied: false,
-            cooldownMs: cdMs(),
-            retryAfterMs: left,
-            suggestedText,
-            note: (generating ? '上一张图仍在生成：' : `画图冷却中（还剩约 ${Math.ceil(left / 1000)} 秒）：`) + '本次**没生成、没入队**，本插件**没有**替你回话。'
-              + '请**自己**用 mcp__qq__send_message 回一句（口吻参考 suggestedText，一两句、别解释机制），然后结束本轮；'
-              + '**不要**再调 generate_image，也不要重试。',
-          }
-        }
+        const blocked = blockedImageResult(genTarget, { fromCommand, masterBypass })
+        if (blocked) return blocked
         // ② 冷却从**触发那一刻**起算、含失败 —— 防上游抖动时反复打、反复花钱
         lastGenAt = Date.now()
         generating = true
@@ -939,7 +939,7 @@ export default {
       permission: 'any',
       description: '直接生成图片：群聊同一条消息发送 @机器人 /draw 提示词；私聊可直接使用',
       async handler(ev) {
-        if (ev.isGroup && !ev.mentionedSelf) {
+        if (ev.isGroup && !ev.mentionedSelf && !ev.wake) {
           ev.stopped = true
           ev.stopReason = 'imagegen:draw-requires-mention'
           return
@@ -954,14 +954,25 @@ export default {
         const prompt = String(match?.[1] || '').trim()
         ev.stopped = true
         ev.stopReason = 'imagegen:draw'
+        if (cfg.drawCommandEnabled === false) {
+          await bot.deliver(ev.chatKey, '/draw 命令当前已关闭')
+          return
+        }
         if (!prompt) {
           await bot.deliver(ev.chatKey, '用法：/draw 提示词')
           return
         }
         try {
-          const result = await executeImage({ prompt, target: ev.chatKey }, {
+          const earlyBlock = blockedImageResult(ev.chatKey, { fromCommand: true, masterBypass: ev.sender?.isMaster === true })
+          if (earlyBlock) {
+            await bot.deliver(ev.chatKey, earlyBlock.suggestedText)
+            return
+          }
+          const image = await bot.prepareEventImages(ev)
+          const result = await executeImage({ prompt, image, target: ev.chatKey }, {
             fromCommand: true,
             masterBypass: ev.sender?.isMaster === true,
+            commandImagePaths: image,
           })
           if (result?.blocked && !result.replied) await bot.deliver(ev.chatKey, result.suggestedText || FALLBACK_BUSY)
         } catch (e) {

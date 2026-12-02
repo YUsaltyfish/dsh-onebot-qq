@@ -10,7 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { pickSplitPoint, splitBubbles } from '../kernel/format.js'
-import { bootKernel, emitRaw, waitFor, ADMIN_QQ, GROUP_ID, MEMBER_QQ, groupAtEvent, privateEvent } from './helpers.mjs'
+import { bootKernel, startPrompt, endPrompt, emitRaw, waitFor, ADMIN_QQ, GROUP_ID, MEMBER_QQ, groupAtEvent, privateEvent } from './helpers.mjs'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -35,10 +35,10 @@ test('quoteEnforce：模型引用「刚触发本轮」的消息且插话未达�
   const h = await boot(t)
   const send = h.ctx._registeredTools.get('mcp__qq__send_message')
   h.ctx.setPromptHandler(async (req) => {
-    // 真机链路：DSH 开一轮 → 工具执行 → 轮结束（turn/start 才绑定本轮上下文）
-    h.ctx.emit('session/event', { id: req.sessionId }, { type: 'turn/start' })
+    // 真机链路：DSH start → 对应请求 user/message 绑定本轮 → 工具执行 → end
+    startPrompt(h.ctx, req)
     await send.execute({ target: `group:${GROUP_ID}`, text: '回复刚来的那条', reply_to: 88 }, { agent: { session: { id: req.sessionId } } })
-    h.ctx.emit('session/event', { id: req.sessionId }, { type: 'turn/end' })
+    endPrompt(h.ctx, req)
   })
   // 本轮 triggerMsgId 由入站消息（88）决定
   h.kernel.activeTurns.set(`group:${GROUP_ID}`, null)
@@ -48,9 +48,9 @@ test('quoteEnforce：模型引用「刚触发本轮」的消息且插话未达�
   assert.equal(h.sent.at(-1).wire.includes('[CQ:reply'), false, '引用刚触发消息（零信息量）被抹掉')
 
   h.ctx.setPromptHandler(async (req) => {
-    h.ctx.emit('session/event', { id: req.sessionId }, { type: 'turn/start' })
+    startPrompt(h.ctx, req)
     await send.execute({ target: `group:${GROUP_ID}`, text: '回复更早那条', reply_to: 77 }, { agent: { session: { id: req.sessionId } } })
-    h.ctx.emit('session/event', { id: req.sessionId }, { type: 'turn/end' })
+    endPrompt(h.ctx, req)
   })
   // 新一轮：消息 89，turnCtx.triggerMsgId=89，显式引用 77 ≠ 触发消息 → 保留
   await emitRaw(h.kernel, groupAtEvent({ text: '触发2', messageId: 89 }))
@@ -176,10 +176,10 @@ test('两条线并发：工具按 DSH 会话 id 认线，target 写错时按会�
   h.ctx.setPromptHandler(async (req) => {
     sessions.push(req.sessionId)
     // 真机链路：turn/start 绑定本轮（私聊），工具才能按会话纠正 target
-    h.ctx.emit('session/event', { id: req.sessionId }, { type: 'turn/start' })
+    startPrompt(h.ctx, req)
     // 模型把 target 写成了群，但本轮其实是私聊会话 → 工具应按会话纠正
     await send.execute({ target: `group:${GROUP_ID}`, text: '我是私聊回复' }, { agent: { session: { id: req.sessionId } } })
-    h.ctx.emit('session/event', { id: req.sessionId }, { type: 'turn/end' })
+    endPrompt(h.ctx, req)
   })
   await emitRaw(h.kernel, privateEvent({ text: '私聊一句', messageId: 110 }))
   await waitFor(() => h.sent.length >= 1, { label: '私聊出站' })

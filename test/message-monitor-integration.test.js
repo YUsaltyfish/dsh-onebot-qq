@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { bootKernel, emitRaw, groupAtEvent, privateEvent, waitFor, ADMIN_QQ, MEMBER_QQ } from './helpers.mjs'
+import { bootKernel, startPrompt, emitRaw, groupAtEvent, privateEvent, waitFor, ADMIN_QQ, MEMBER_QQ } from './helpers.mjs'
 import { createAdminEndpoints, ENDPOINTS } from '../admin/endpoints.js'
 import { createAdminHost } from '../admin/host.js'
 
@@ -102,7 +102,7 @@ test('合批保留监测instruction对应消息ID，未命中消息并入正文�
   assert.match(req.content[0].text, /消息ID：730/)
   assert.match(req.content[0].text, /这是后补的旁注/)
   assert.equal((req.content[0].text.match(/消息监测指令/g) || []).length, 1)
-  h.ctx.emit('session/event', { id: req.sessionId }, { type: 'turn/start' })
+  startPrompt(h.ctx, req)
   assert.equal(h.kernel.turnBySession.get(req.sessionId).isMaster, false)
 })
 

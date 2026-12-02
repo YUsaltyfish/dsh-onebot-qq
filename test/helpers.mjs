@@ -183,6 +183,30 @@ export function createMockCtx(opts = {}) {
   return ctx
 }
 
+const promptTurns = new WeakMap()
+const sessionTurnSequences = new WeakMap()
+
+/** 显式模拟真实 DSH 回合；只绑定调用者指定的请求，绝不猜 pending FIFO。 */
+export function startPrompt(ctx, req, { turn, messageId = `user-${req.requestId}` } = {}) {
+  if (!req?.sessionId || !req?.requestId) throw new Error('startPrompt requires sessionId and requestId')
+  let sequences = sessionTurnSequences.get(ctx)
+  if (!sequences) sessionTurnSequences.set(ctx, (sequences = new Map()))
+  turn ??= (sequences.get(req.sessionId) || 0) + 1
+  sequences.set(req.sessionId, turn)
+  promptTurns.set(req, turn)
+  ctx.emit('session/event', { id: req.sessionId }, { type: 'turn/start', data: { turn } })
+  ctx.emit('session/event', { id: req.sessionId }, {
+    type: 'user/message',
+    data: { role: 'user', id: messageId, source: { kind: 'user', rpcId: req.requestId }, content: req.content },
+  })
+  return turn
+}
+
+export function endPrompt(ctx, req, turn = promptTurns.get(req)) {
+  if (!Number.isInteger(turn)) throw new Error('endPrompt requires a started prompt or explicit turn')
+  ctx.emit('session/event', { id: req.sessionId }, { type: 'turn/end', data: { turn, reason: 'completed' } })
+}
+
 /** 给 kernel.onebot 打桩（autoConnect:false 下不会碰真实网络）。 */
 export function stubNapcat(kernel) {
   const sent = []

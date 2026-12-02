@@ -5,7 +5,7 @@ import path from 'node:path'
 import http from 'node:http'
 import { apply } from '../index.js'
 import { createFakeOneBot } from './fake-onebot.mjs'
-import { createMockCtx, tmpDir, writeInstanceConfig, waitFor, ADMIN_QQ, MEMBER_QQ } from './helpers.mjs'
+import { createMockCtx, startPrompt, tmpDir, writeInstanceConfig, waitFor, ADMIN_QQ, MEMBER_QQ } from './helpers.mjs'
 
 const image = (n) => Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(24, n)])
 async function fixture(t, loadImages = true) {
@@ -65,7 +65,7 @@ test('群先@再非唤醒尾图：只在flush后下载，按消息顺序带视�
   const text = req.content[0].text
   assert.match(text, /图片1 对应消息发送者 主人\(QQ:10001\)，消息ID:501/)
   assert.match(text, /图片2 对应消息发送者 路人\(QQ:10002\)，消息ID:502/)
-  h.ctx.emit('session/event', { id: req.sessionId }, { type: 'turn/start' })
+  startPrompt(h.ctx, req)
   assert.equal(h.kernel.turnBySession.get(req.sessionId).isMaster, false)
 })
 
