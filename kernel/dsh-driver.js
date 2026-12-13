@@ -120,6 +120,7 @@ export function createDshDriver(opts) {
    * 归档不在这里做：归档可能因会话正忙而失败，调用方要自己决定失败后怎么处理。
    */
   function forgetSession(chatKey) {
+    creating.delete(chatKey)
     const sessionId = sessions.get(chatKey)
     if (!sessionId) return null
     sessions.delete(chatKey)
@@ -188,7 +189,10 @@ export function createDshDriver(opts) {
   async function ensureUnarchived(sessionId) {
     try {
       const reg = ctx.get('workspaceRegistry')
-      if (reg?.archivedSessionIds?.includes(sessionId)) await reg.unarchiveSession(sessionId)
+      if (reg?.archivedSessionIds?.includes(sessionId)) {
+        await reg.unarchiveSession(sessionId)
+        return true
+      }
     } catch (e) {
       log.debug(`解除会话归档失败 (${sessionId}): ${e.message}`)
     }
@@ -203,37 +207,46 @@ export function createDshDriver(opts) {
     if (closed) throw new Error('会话驱动已关闭')
     const existing = sessions.get(chatKey)
     if (existing) {
-      await ensureUnarchived(existing)   // 被归档的会话 = 每步都被门禁挡死，先解档再说
+      const reopened = await ensureUnarchived(existing)
+      if (sessions.get(chatKey) !== existing) {
+        if (reopened) {
+          try { await archive(existing) } catch (e) { log.debug(`重新归档旧会话失败 (${existing}): ${e.message}`) }
+        }
+        throw new Error('QQ 会话已重置')
+      }
       if (closed) throw new Error('会话驱动已关闭')
       return existing
     }
+    // 让重置全部也能看到尚未写入会话映射的线。
+    const signal = opts.state?.get(chatKey)?.resetController?.signal
     const inflight = creating.get(chatKey)
     if (inflight) return inflight      // 同一条线两条消息同秒进来时，别建出两条会话
     const task = (async () => {
       const selection = configuredChatModel()
       let sessionId = await ipCreateSession()
-      if (!closed && (selection.provider || selection.model)) {
+      const current = () => !closed && !signal?.aborted && creating.get(chatKey) === task
+      if (current() && (selection.provider || selection.model)) {
         let attempted = false
         try {
           if (!selection.provider || !selection.model) throw new Error('模型提供商与模型 ID 必须成对填写')
           await selectSessionModel(sessionId, selection, () => { attempted = true })
         } catch (error) {
-          if (!closed) {
+          if (current()) {
             // A failed selection can have already changed the session; never prompt that session as a fallback.
             if (attempted) {
               await archive(sessionId).catch(() => {})
-              if (!closed) sessionId = await ipCreateSession()
+              if (current()) sessionId = await ipCreateSession()
             }
-            if (!closed) {
+            if (current()) {
               chatModelFallback = { ...selection, at: Date.now() }
               log.warn(`新建 QQ 会话无法应用指定模型，沿用 DSH 默认：${error.message}`)
             }
           }
         }
       }
-      if (closed) {
+      if (!current()) {
         try { await archive(sessionId) } catch (e) { log.debug(`归档未提交会话失败 (${sessionId}): ${e.message}`) }
-        throw new Error('会话驱动已关闭')
+        throw new Error(closed ? '会话驱动已关闭' : 'QQ 会话已重置')
       }
       sessions.set(chatKey, sessionId)
       saveSessions()
@@ -242,7 +255,9 @@ export function createDshDriver(opts) {
       // force 跳过节流：不然刚建的会话要等下一轮消息（最多再等 60s）才在侧栏显示成「群名 (群号)」。
       syncSessionTitles({ force: true }).catch(() => {})
       return sessionId
-    })().finally(() => creating.delete(chatKey))
+    })().finally(() => {
+      if (creating.get(chatKey) === task) creating.delete(chatKey)
+    })
     creating.set(chatKey, task)
     return task
   }
@@ -461,28 +476,31 @@ export function createDshDriver(opts) {
   }
 
   /** 统一入口：失败先丢图重发纯文本的降级策略，底层提交走 sessionController。 */
-  async function prompt(sessionId, promptText, imageParts, requestId = crypto.randomUUID()) {
+  async function prompt(sessionId, promptText, imageParts, requestId = crypto.randomUUID(), signal = new AbortController().signal) {
     const content = contentOf(promptText, imageParts)
     try {
-      await submitPrompt(sessionId, content, requestId)
+      await submitPrompt(sessionId, content, requestId, signal)
     } catch (e) {
+      signal.throwIfAborted()
       const kind = content.length > 1 ? classifyImageFailure(e) : ''
       if (!kind) throw e
       log.warn(`${kind === 'size' ? '图片超出 DSH 限额' : '本会话模型不支持图片'}, 丢图重发纯文本 (${sessionId}): ${e.message}`)
       await submitPrompt(sessionId, [
         { type: 'text', text: promptText + degradeSuffix(kind, content.length - 1) },
-      ], requestId)
+      ], requestId, signal)
     }
     return true
   }
 
   /** 提交：唯一正确路径就是 sessionController.prompt（理由见文件头）。 */
-  async function submitPrompt(sessionId, content, requestId) {
+  async function submitPrompt(sessionId, content, requestId, signal) {
+    signal.throwIfAborted()
     if (closed) throw new Error('会话驱动已关闭')
-    await ctx.sessionController.prompt(
+    const result = await ctx.sessionController.prompt(
       { requestId, sessionId, mode: 'queue', content },
-      new AbortController().signal,   // 本驱动不主动中断准入阶段；取消走 cancel()
+      signal,
     )
+    if (result?.accepted === false) throw new Error('DSH 拒绝接收回合')
   }
 
   // ── 取消 / 改名 / 归档 ──────────────────────────────────────
@@ -515,9 +533,9 @@ export function createDshDriver(opts) {
    *
    * 2026-11-04 起改为**从唤醒消息倒查**：区间 = `[水位, 唤醒消息)`，最多 `groupContextCount` 条
    * （靠近唤醒的优先）。等待槽合并进来的后随消息已经在正文里，这里按 `mergedIds` 排除 + 不越过
-   * 唤醒消息，避免同一句话出现两遍。锚点消息在窗口里找不到（被刷掉）时退化为"取到窗口末尾"。
+   * 唤醒消息，避免同一句话出现两遍。锚点找不到时用事件时间限制窗口。
    *
-   * **注意返回结构**：`{ block, images }`。`block` 是 `\n[群聊上文]\n[昵称(QQ:号)]: 内容…`
+   * 返回 `{ block, images, cursor }`，由 QQ 内核在 DSH 接受 prompt 后提交游标。`block` 是 `\n[群聊上文]\n[昵称(QQ:号)]: 内容…`
    * （契约里 historyBlock 自带前缀，没新增就 ''）；`images` 是窗口里**真实图片**（表情包不算）
    * 的扁平列表，最多和"入站条数"同步（count 张，取最近），供内核按配置决定是否下载送模型。
    * 兼容：旧调用方用 `fetchGroupContext()` 拿字符串（= detailed 的 block）。
@@ -526,69 +544,89 @@ export function createDshDriver(opts) {
    * @param {number} count 最多给几条
    */
   async function fetchGroupContextDetailed(ev, count) {
-    const empty = { block: '', images: [] }
+    const empty = { block: '', images: [], cursor: null }
     const onebot = onebotOf()
     if (!ev?.groupId || !onebot || !(count > 0)) return empty
     try {
       const mergedIds = new Set((Array.isArray(ev._scratch?.mergedIds) ? ev._scratch.mergedIds : []).map(String))
       const anchorId = ev.messageId == null ? null : String(ev.messageId)
-      // 多拉一点：窗口要同时包住"水位"和"唤醒消息"，合并进来的条数也算进去
+      const state = opts.state?.get(ev.chatKey)
+      const lastId = state?.lastContextId
+      const lastTime = state?.lastContextTime
+      const lastTimeIds = new Set(state?.lastContextTimeIds)
+      if (lastId != null) lastTimeIds.add(String(lastId))
       const list = await onebot.groupHistory(ev.groupId, count + mergedIds.size + 10)
       if (!Array.isArray(list) || !list.length) return empty
-      const state = opts.state?.get(ev.chatKey)
-      let start = 0
-      if (state?.lastContextId != null) {
-        const i = list.findIndex((m) => String(m.message_id) === String(state.lastContextId))
-        if (i >= 0) start = i + 1
-      }
-      // 终点 = 唤醒消息之前（唤醒本身是当前正文；它后面的都已合并进正文）
-      let end = list.length
-      let anchorIdx = -1
-      if (anchorId != null) {
-        anchorIdx = list.findIndex((m) => String(m.message_id) === anchorId)
-        if (anchorIdx >= 0) end = anchorIdx
-      }
       const now = Date.now()
       const selfId = onebot.selfId
-      // entries 与最终注入的行一一对应：行、图片、发送者一起带着，避免"行截断了图还留着"。
-      const entries = []
-      for (const m of list.slice(start, end)) {
-        const mid = String(m.message_id)
-        if (mergedIds.has(mid)) continue                                  // 已并进正文
-        if (now - Number(m.time) * 1000 > GROUP_CONTEXT_MAX_AGE_MS) continue
-        const who = m.sender?.card || m.sender?.nickname || String(m.sender?.user_id ?? '')
-        const uid = m.sender?.user_id ?? ''
-        // 行格式与"当前消息"的前缀统一成 `[昵称(QQ:号)]: 内容`：不带号时同名/近名的人会串。
-        // extractText 吃三种入参（段数组 / CQ 串 / 带 message 的对象）—— 历史条目两种形态都有。
-        const raw = m.message ?? m.raw_message
-        const parsed = extractText(raw, selfId)
-        const txt = clipChars(parsed.text, 120).trim()
-        if (!txt) continue
-        entries.push({
-          line: `[${who}(QQ:${uid})]: ${txt}`,
-          // 只要真实图片；表情包（[表情]）不送视觉，避免为表情水群烧 token。
-          images: (Array.isArray(parsed.images) ? parsed.images : []).filter((im) => !im.isSticker),
-          sender: { qq: Number(uid) || null, name: String(who || ''), card: m.sender?.card ?? null },
-          messageId: m.message_id ?? null,
-        })
-      }
-      // 水位推进到"本轮确实看过的最后一条"：合并进来的最后一条 > 唤醒消息 > 窗口末尾（无锚点时）。
-      if (state) {
-        let seenIdx = anchorIdx
-        for (let i = list.length - 1; i >= 0 && seenIdx >= 0; i -= 1) {
-          if (mergedIds.has(String(list[i].message_id))) { seenIdx = Math.max(seenIdx, i); break }
-        }
-        const lastSeen = seenIdx >= 0 ? list[seenIdx] : list[list.length - 1]
-        state.lastContextId = lastSeen?.message_id ?? state.lastContextId
-      }
-      const win = entries.slice(-count)
-      // 图片与"入站条数"同步：最近 count 张（一张消息带多图时也受同一上限约束）。
-      const images = win
-        .flatMap((entry) => entry.images.map((im) => ({ ...im, sender: entry.sender, messageId: entry.messageId })))
-        .slice(-count)
       return {
-        block: win.length ? `\n[群聊上文]\n${win.map((entry) => entry.line).join('\n')}` : '',
-        images,
+        ...render(mergedIds),
+        // before-turn 可能排除合批源。用同一份历史和水位重算，避免重复请求 OneBot。
+        forMergedIds: (ids) => render(new Set(ids.map(String))),
+      }
+
+      function render(mergedIds) {
+        const indexOf = (id) => id == null ? -1 : list.findIndex((m) => String(m.message_id) === String(id))
+        const previous = indexOf(lastId)
+        const anchor = indexOf(anchorId)
+        const messageTime = (m) => Number(m.time) * 1000 || null
+        // 找不到锚点时，以事件时间限制窗口，避免取入明显在唤醒之后的消息。
+        const future = anchor < 0 && anchorId != null && ev.time > 0
+          ? list.findIndex((m) => messageTime(m) > ev.time) : -1
+        const end = anchor >= 0 ? anchor : future >= 0 ? future : list.length
+        const afterCursor = (m) => {
+          if (previous >= 0 || lastTime == null) return true
+          const time = messageTime(m)
+          // 协议端时间精度为秒。游标不在窗口时，同秒只排除已见的消息。
+          return time > lastTime || (time === lastTime && !lastTimeIds.has(String(m.message_id)))
+        }
+        // entries 与最终注入的行一一对应：行、图片、发送者一起带着，避免"行截断了图还留着"。
+        const entries = []
+        for (const m of list.slice(previous + 1, end)) {
+          if (!afterCursor(m)) continue
+          const mid = String(m.message_id)
+          if (mergedIds.has(mid)) continue                                  // 已并进正文
+          if (now - Number(m.time) * 1000 > GROUP_CONTEXT_MAX_AGE_MS) continue
+          const who = m.sender?.card || m.sender?.nickname || String(m.sender?.user_id ?? '')
+          const uid = m.sender?.user_id ?? ''
+          // 行格式与"当前消息"的前缀统一成 `[昵称(QQ:号)]: 内容`：不带号时同名/近名的人会串。
+          // extractText 吃三种入参（段数组 / CQ 串 / 带 message 的对象）—— 历史条目两种形态都有。
+          const raw = m.message ?? m.raw_message
+          const parsed = extractText(raw, selfId)
+          const txt = clipChars(parsed.text, 120).trim()
+          if (!txt) continue
+          entries.push({
+            line: `[${who}(QQ:${uid})]: ${txt}`,
+            // 只要真实图片；表情包（[表情]）不送视觉，避免为表情水群烧 token。
+            images: (Array.isArray(parsed.images) ? parsed.images : []).filter((im) => !im.isSticker),
+            sender: { qq: Number(uid) || null, name: String(who || ''), card: m.sender?.card ?? null },
+            messageId: m.message_id ?? null,
+          })
+        }
+        // 历史按协议返回的位置前进。消息 ID 只用于匹配，不能拿来比较先后。
+        let seen = anchor >= 0 ? anchor : end - 1
+        for (let i = list.length - 1; i > seen; i -= 1) {
+          if (mergedIds.has(String(list[i].message_id))) { seen = i; break }
+        }
+        const lastSeen = list[seen]
+        let cursor = null
+        if (seen > previous && lastSeen?.message_id != null && afterCursor(lastSeen)) {
+          const time = messageTime(lastSeen)
+          const timeIds = time === lastTime ? new Set(lastTimeIds) : new Set()
+          for (const m of list.slice(0, seen + 1)) {
+            if (m.message_id != null && messageTime(m) === time) timeIds.add(String(m.message_id))
+          }
+          cursor = { id: String(lastSeen.message_id), time, timeIds: [...timeIds] }
+        }
+        const win = entries.slice(-count)
+        // 图片与"入站条数"同步：最近 count 张（一张消息带多图时也受同一上限约束）。
+        const images = win
+          .flatMap((entry) => entry.images.map((im) => ({ ...im, sender: entry.sender, messageId: entry.messageId })))
+          .slice(-count)
+        return {
+          block: win.length ? `\n[群聊上文]\n${win.map((entry) => entry.line).join('\n')}` : '',
+          images, cursor,
+        }
       }
     } catch (e) {
       log.debug(`取群聊上文失败 (${ev.groupId}): ${e.message}`)

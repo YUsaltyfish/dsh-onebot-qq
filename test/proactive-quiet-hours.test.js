@@ -126,9 +126,10 @@ test('continuation chain is discarded overnight; normal replies remain unaffecte
 })
 
 test('disabling quiet hours explicitly allows private opportunity at night', async () => {
-  const { p, tick, calls } = setup('2026-11-06T23:30:00', { quietHours: { enabled: false } })
+  const { p, set, tick, calls } = setup('2026-11-06T23:30:00', { quietHours: { enabled: false } })
   assert.equal(p.config.reply.quietHours.start, '23:00')
   assert.equal(p.isQuietTime(), false)
+  set('2026-11-06T23:31:00')
   await tick()
   assert.equal(calls.filter((call) => !call.isGroup).length, 1)
 })

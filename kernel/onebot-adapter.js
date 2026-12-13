@@ -688,9 +688,10 @@ export class OneBotAdapter {
    *
    * @param {string} target group:<群号> | private:<QQ号>（按昵称找人时需要群号）
    * @param {string} user QQ 号（优先）或群名片/昵称
+   * @param {{fresh?:boolean}} [opts] `fresh` = 跳过本地缓存重新下载（对方刚换头像时用）
    * @returns {Promise<{ok:true, user_id:number, name:string, path:string, url:string, cached:boolean, bytes:number}>}
    */
-  async fetchAvatar(target, user) {
+  async fetchAvatar(target, user, { fresh = false } = {}) {
     const { type, id } = chatTarget(target)
     const raw = String(user || '').trim().replace(/^@/, '')
     if (!raw) throw new Error('user 不能为空（QQ 号，或群会话里的群名片/昵称）')
@@ -713,10 +714,12 @@ export class OneBotAdapter {
     const file = path.join(this.avatarDir, `${qq}.jpg`)
     const cacheMs = this.avatarCacheHours * 3600 * 1000
     let cached = false
-    try {
-      const st = fs.statSync(file)
-      if (st.isFile() && st.size > 100 && Date.now() - st.mtimeMs < cacheMs) cached = true
-    } catch { /* 没缓存就下载 */ }
+    if (!fresh) {
+      try {
+        const st = fs.statSync(file)
+        if (st.isFile() && st.size > 100 && Date.now() - st.mtimeMs < cacheMs) cached = true
+      } catch { /* 没缓存就下载 */ }
+    }
     if (!cached) {
       const res = await fetch(url, { signal: AbortSignal.timeout(20000) })
       if (!res.ok) throw new Error(`头像下载失败: HTTP ${res.status}`)

@@ -117,11 +117,12 @@ test('驱动层兼容：fetchGroupContext 仍返回文本；fetchGroupContextDet
   assert.equal(detailed.images[0].url, srv.url(1))
   assert.equal(detailed.images[0].messageId, 731)
   assert.deepEqual(detailed.images[0].sender, { qq: MEMBER_QQ, name: '群友', card: '' })
-  // 水位已推进 → 兼容接口返回字符串且不带旧消息
+  // 两个接口都只读，读取快照不改变已提交的群上文。
   const text = await h.kernel.dsh.fetchGroupContext(ev, 5)
   assert.equal(typeof text, 'string')
-  assert.equal(text, '')
-  assert.equal((await h.kernel.dsh.fetchGroupContextDetailed(ev, 5)).images.length, 0)
+  assert.equal(text, detailed.block)
+  assert.equal(h.kernel.state.get(chatKey).lastContextId, null)
+  assert.equal(detailed.cursor.id, '732')
 })
 
 test('被引图与上文图是同一张时只入站一次（按 url/file 去重）', async (t) => {

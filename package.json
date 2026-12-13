@@ -44,12 +44,12 @@
     "@deepseek-ai/dsh-tools": "*"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node scripts/run-tests.mjs",
     "check:syntax": "node scripts/check-syntax.mjs",
     "check:secrets": "node scripts/check-no-secrets.mjs",
     "check:pack": "node scripts/check-pack.mjs",
     "check": "node scripts/check-syntax.mjs && node scripts/check-no-secrets.mjs && node scripts/check-pack.mjs",
-    "verify": "node --test && node scripts/check-syntax.mjs && node scripts/check-no-secrets.mjs && node scripts/check-pack.mjs",
+    "verify": "node scripts/run-tests.mjs && node scripts/check-syntax.mjs && node scripts/check-no-secrets.mjs && node scripts/check-pack.mjs",
     "prepack": "node scripts/check-no-secrets.mjs && node scripts/check-pack.mjs"
   },
   "dsh": {

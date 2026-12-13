@@ -1,8 +1,7 @@
 /**
  * kernel/state-pipeline.js — 会话状态 / 入站管线 / **唯一出站实现**。
  *
- * 这里替代历史实现里散落的一堆隐式共享 Map（lastSendAt / followUp / turnAnchor / spontTurn…）：
- * 状态收进 ChatState，回合串行进 ChatState.serialize，出站只剩 createDeliver 一份。
+ * 会话状态与串行任务由 ChatState 管理，出站由 createDeliver 统一处理。
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -27,15 +26,20 @@ const emptyChatState = () => ({
   lastInboundAt: 0,
   arrivalSequence: 0, // 本线消息入站序号，回合记录基线，不受异步准入耗时影响
   lastContextId: null, // 群上文水位（只补新消息，不整份重发）
-  turnQueue: [],      // 引用锚队列：每轮 wake 后 push { triggerId, arrived, at }
+  lastContextTime: null,
+  lastContextTimeIds: [],
+  resetController: new AbortController(),
+  ingressController: new AbortController(),
+  pendingAdmissions: 0,
 })
 
 export class ChatState {
-  constructor({ log = console, turnAnchorTtlMs = 300000 } = {}) {
+  constructor({ log = console } = {}) {
     this.log = log
-    this.turnAnchorTtlMs = turnAnchorTtlMs
     this.map = new Map()
-    this.chains = new Map() // chatKey → 该线"上一轮结束"的 promise
+    this.chains = new Map() // 封批准备与 prompt 准入
+    this.ingress = new Map() // 门禁放行后的唤醒与节奏决策
+    this.gateChains = new Map() // 只串硬门禁，放行后的只读查询可并行
   }
 
   get(chatKey) {
@@ -45,76 +49,53 @@ export class ChatState {
     return s
   }
 
-  /**
-   * 同一个会话（QQ 线）**串行**跑回合。
-   * 以前两轮可以交错：后一轮顶掉引用锚 + DSH 会话里两轮上下文搅在一起 → 前一轮的回答挂到
-   * 后一条消息上（甚至像"认错人"）。前一轮抛错也照跑下一轮 —— 不能让一条线卡死，错误只进日志。
-   */
+  /** 同一会话的任务按调用顺序执行。一个任务失败后，后续任务仍会执行。 */
   serialize(chatKey, fn) {
-    const k = String(chatKey)
-    const prev = this.chains.get(k) || Promise.resolve()
+    return this.enqueue(this.chains, chatKey, fn)
+  }
+
+  serializeGate(chatKey, fn) {
+    return this.enqueue(this.gateChains, chatKey, fn)
+  }
+
+  serializeIngress(chatKey, fn) {
+    return this.enqueue(this.ingress, chatKey, fn)
+  }
+
+  enqueue(chains, chatKey, fn) {
+    const key = String(chatKey)
+    const prev = chains.get(key) || Promise.resolve()
     const next = prev.then(fn, fn)
-    this.chains.set(k, next.then(() => {}, () => {}))
+    const release = () => { if (chains.get(key) === tail) chains.delete(key) }
+    const tail = next.then(release, release)
+    chains.set(key, tail)
     return next
+  }
+
+  resetLine(chatKey, { keepQueuedIngress = false } = {}) {
+    const key = String(chatKey)
+    const st = this.get(key)
+    const previous = st.resetController
+    const ingress = keepQueuedIngress ? null : st.ingressController
+    if (ingress) {
+      st.ingressController = new AbortController()
+      this.gateChains.delete(key)
+      this.ingress.delete(key)
+    }
+    st.resetController = new AbortController()
+    // 新会话可以准入，旧链上的任务靠上一代 signal 退出。
+    this.chains.delete(key)
+    st.pendingAdmissions = 0
+    st.lastContextId = null
+    st.lastContextTime = null
+    st.lastContextTimeIds = []
+    if (st._scratch) delete st._scratch['group-memory:seen']
+    ingress?.abort()
+    previous.abort()
   }
 
   markSent(chatKey) {
     this.get(chatKey).lastSendAt = Date.now()
-  }
-
-  // ── 引用锚（旧 markTurnAnchor / turnAnchorFor / countTurnArrival / quoteNeed）──
-  // 判据不是"自上次发言以来刷了多少"，而是"唤醒那条 → 这轮回复真的发出去之间插了几条"：
-  // 中间插了话 → 回复得挂引用（否则别人不知道在回哪条）；一条没插 → 引用零信息量，不挂。
-
-  /** 每开一轮 push 一个锚。**队列不是单槽**：同群两轮交错时后一轮会顶掉前一轮的锚，
-   *  前一轮输出就挂到后一条消息上（线上真实踩过）。出站取队首＝最早那轮。 */
-  markTurnAnchor(chatKey, triggerId) {
-    if (triggerId == null || !chatKey) return
-    const q = this.get(chatKey).turnQueue
-    q.push({ triggerId: Number(triggerId), arrived: 0, at: Date.now() })
-    while (q.length > 5) q.shift() // 异常情况下别让队列无限长
-  }
-
-  /** 取本轮锚；过期（默认 5 分钟）就当没有 —— 免得隔很久的散消息误挂引用 */
-  anchorFor(chatKey) {
-    const q = this.get(chatKey).turnQueue
-    while (q.length && Date.now() - q[0].at > this.turnAnchorTtlMs) q.shift()
-    return q[0] || null
-  }
-
-  /** 唤醒之后、回复之前同群又来了几条（跳过唤醒那条自己；队列里每个未答复的锚各记一笔，不串轮） */
-  countArrival(chatKey, messageId) {
-    for (const a of this.get(chatKey).turnQueue) {
-      if (messageId != null && Number(messageId) === a.triggerId) continue
-      a.arrived += 1
-    }
-  }
-
-  /**
-   * 这一轮**真正结束**（DSH turn/end）时消费它的锚。
-   *
-   * 旧桥接的语义：锚从 `turn/start` 活到 `turn/end`，出站取队首＝正在回的那轮；
-   * 一轮发多条也只消费一次。**不要**在 prompt admission 时消费 —— 那时模型还没跑，
-   * 回复属于哪一轮就说不清了（引错人的根因）。
-   * triggerId 不匹配时按 id 兜底删（防御异常/乱序）。
-   */
-  consumeTurnAnchor(chatKey, triggerId) {
-    const q = this.get(chatKey).turnQueue
-    if (!q.length) return null
-    let idx = 0
-    if (triggerId != null && Number(q[0].triggerId) !== Number(triggerId)) {
-      idx = q.findIndex((a) => Number(a.triggerId) === Number(triggerId))
-      if (idx < 0) return null
-    }
-    const [removed] = q.splice(idx, 1)
-    return removed || null
-  }
-
-  /** need = 0 → 永不自动挂（全交给模型显式传 replyTo） */
-  quoteNeed(chatKey, need = 1) {
-    const n = Number.isFinite(Number(need)) ? Number(need) : 1
-    const a = this.anchorFor(chatKey)
-    return { allow: n > 0 && !!a && a.arrived >= n, arrived: a ? a.arrived : 0, need: n, triggerId: a ? a.triggerId : null }
   }
 }
 
@@ -158,14 +139,14 @@ export class Pipeline {
   /** 系统合成轮只检查硬门禁，不采集、不拦截、不冒充真人唤醒。 */
   async checkGate(ev) {
     await this.runStage('pre-gate', ev)
-    return Boolean(ev && !ev.stopped)
+    return Boolean(ev && !ev.stopped && !ev._scratch?.resetSignal?.aborted)
   }
 
   /** 复用同一阶段的排序、容错与 stop 语义。 */
   async runStage(stage, ev) {
-    if (!ev || ev.stopped) return
+    if (!ev) return
     for (const s of [...this.stages.get(stage)]) {
-      if (ev.stopped) break
+      if (ev.stopped || ev._scratch?.resetSignal?.aborted) break
       if (stage === 'passive-tap') {
         try { Promise.resolve(s.fn(ev)).catch((e) => this._fail(e, stage, s.pluginId, ev)) }
         catch (e) { this._fail(e, stage, s.pluginId, ev) }
@@ -182,19 +163,24 @@ export class Pipeline {
   }
 
   /**
-   * 依次跑五个阶段；没被 stop 且有 wake 才把这一轮交给 terminal（拼 prompt → 交模型）。
+   * 依次跑入站前四个阶段，before-turn 留给节奏层安排。
    * 容错语义按契约分两种：
    *   · pre-gate **fail-closed**：插件抛错 = 拦住这条（门禁自己都不确定能不能放，就别放）；
    *   · passive-tap **fire-and-forget**：不 await、抛错只记日志（采集/留档不许拖慢也不许弄挂聊天）；
    *   · 其余阶段逐个 try/catch：异常只记日志 + onPluginError，继续下一个。
    */
-  async run(ev, terminal) {
-    if (!ev || ev.stopped) return undefined
+  async runToWake(ev, { gateChecked = false } = {}) {
     for (const stage of STAGES) {
+      if (stage === 'before-turn' || !ev || ev.stopped || ev._scratch?.resetSignal?.aborted) return
+      if (stage === 'pre-gate' && gateChecked) continue
       await this.runStage(stage, ev)
-      if (ev.stopped) return undefined
     }
-    if (!ev.wake) return undefined // 没唤醒 = 这条不归模型管
+  }
+
+  async run(ev, terminal) {
+    await this.runToWake(ev)
+    await this.runStage('before-turn', ev)
+    if (!ev || ev.stopped || !ev.wake || ev._scratch?.resetSignal?.aborted) return undefined
     // 唤醒通过才创建 TurnContext。⚠️ **不要**把它塞进 AsyncLocalStorage 再调 terminal：
     //   terminal 会排等待槽定时器（pacing.submit）并提交 prompt；Node 定时器与 DSH agent 的
     //   长期循环都会继承当时 ALS 的 store —— 一次唤醒的上下文会粘住整段活动，
@@ -222,7 +208,8 @@ async function sendLongAsForward({ onebot, log, target, text, longForward, reply
     type: 'node',
     data: { uin, name, content: [{ type: 'text', data: { text: escapeCq(t) } }] },
   }))
-  await checkBeforeSend()
+  const guard = checkBeforeSend()
+  if (guard) await guard
   try {
     // 合并转发同样非幂等：retries:0（同一张卡片发两遍比发失败还糟）
     const messageId = await onebot.sendForward(target, nodes, {
@@ -237,7 +224,8 @@ async function sendLongAsForward({ onebot, log, target, text, longForward, reply
     let messageId = null
     for (let i = 0; i < parts.length; i++) {
       if (i > 0) await new Promise((r) => setTimeout(r, 500)) // 同一秒灌一堆像刷屏
-      await checkBeforeSend()
+      const guard = checkBeforeSend()
+      if (guard) await guard
       messageId = await onebot.sendMessage(target, escapeCq(parts[i]))
     }
     return { messageId, mode: 'forward-fallback' }
@@ -330,14 +318,15 @@ export function createDeliver({ onebot, log = console, adminQq = null, longForwa
     let mode = out.replyTo != null ? 'reply' : (out.ats.length ? 'at' : 'plain')
     if (wantForward) {
       ({ messageId, mode } = await sendLongAsForward({ onebot, log, target: to, text: out.text, longForward: lf, replyMaxLength,
-        checkBeforeSend: async () => { if (beforeSend) await beforeSend(out) },
+        checkBeforeSend: () => beforeSend?.(out),
       }))
     } else {
       wire = (out.replyTo != null ? `[CQ:reply,id=${out.replyTo}] ` : '')
         + (out.ats.length ? out.ats.map((q) => `[CQ:at,qq=${q}]`).join(' ') + ' ' : '')
         + escapeCq(out.text)
       // 最终守卫 fail-closed；不能像装饰钩子一样吞掉异常后继续发送。
-      if (beforeSend) await beforeSend(out)
+      const guard = beforeSend?.(out)
+      if (guard) await guard
       messageId = await onebot.sendMessage(to, wire)
     }
     const rec = { target: to, text: out.text, ats: out.ats, replyTo: out.replyTo, mode, messageId, hits: safe.hits, wire, turnCtx: out.turnCtx }
@@ -397,7 +386,8 @@ export function createDeliver({ onebot, log = console, adminQq = null, longForwa
     // caption 里的 [ ] 会把 CQ 码拆坏，必须转义；cqBody 本身是 CQ 码，不能碰
     const wire = (cap ? escapeCq(cap) + ' ' : '') + cqBody
     const turnCtx = turnStore.getStore() ?? null
-    if (beforeSend) await beforeSend({ target: to, turnCtx, mode: 'media', text: cap })
+    const guard = beforeSend?.({ target: to, turnCtx, mode: 'media', text: cap })
+    if (guard) await guard
     const messageId = await onebot.sendMedia(to, wire)
     // 媒体消息也带上本轮上下文（主动接话统计"已接"、留档排查都要它）；没有上下文时保持 null
     const rec = { target: to, text: cap, ats: [], replyTo: null, mode: 'media', messageId, hits: safe.hits, wire, turnCtx }

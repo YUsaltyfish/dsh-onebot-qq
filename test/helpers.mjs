@@ -16,8 +16,31 @@ export const ADMIN_QQ = 10001
 export const GROUP_ID = 20001
 export const MEMBER_QQ = 10002
 
+/** 本进程建的临时目录；退出时统一清理（QQ_TEST_KEEP_TMP=1 可保留现场）。 */
+const createdTmpDirs = []
+let tmpCleanupInstalled = false
+
+function installTmpCleanup() {
+  if (tmpCleanupInstalled) return
+  tmpCleanupInstalled = true
+  process.on('exit', () => {
+    if (process.env.QQ_TEST_KEEP_TMP === '1') return
+    for (const dir of createdTmpDirs) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 })
+      } catch {
+        // 清理失败不改变测试结论；极端情况（SIGKILL）残留由运维兜底。
+      }
+    }
+    createdTmpDirs.length = 0
+  })
+}
+
 export function tmpDir(tag = 't') {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `qqbot-${tag}-`))
+  installTmpCleanup()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `qqbot-${tag}-`))
+  createdTmpDirs.push(dir)
+  return dir
 }
 
 /** v2 实例配置：默认值 + 占位 协议端地址 + 关留档。 */
@@ -173,6 +196,8 @@ export function createMockCtx(opts = {}) {
       promptHandler = fn
     },
     _registeredTools: registeredTools,
+    /** 测试可直接塞宿主服务（如 attachments），get() 会读到。 */
+    _services: services,
     _effects: effects,
     _prompts: prompts,
     _sessions: sessions,
@@ -334,16 +359,16 @@ export async function waitFor(fn, { timeoutMs = 8000, label = '条件' } = {}) {
 }
 
 /**
- * 旁路记录内核实收的入站事件（Pipeline.run 入口），断言 stopReason / wake 用。
+ * 旁路记录内核实收的入站事件（Pipeline.runToWake 入口），断言 stopReason / wake 用。
  * 返回 { events, last() }；不改变管线行为。
  */
 export function tapInbound(kernel) {
   const events = []
   const pipeline = kernel.pipeline
-  const original = pipeline.run.bind(pipeline)
-  pipeline.run = async (ev, terminal) => {
+  const original = pipeline.runToWake.bind(pipeline)
+  pipeline.runToWake = (ev, options) => {
     events.push(ev)
-    return original(ev, terminal)
+    return original(ev, options)
   }
   return { events, last: () => events[events.length - 1] }
 }

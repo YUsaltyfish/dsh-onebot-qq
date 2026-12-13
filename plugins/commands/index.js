@@ -102,34 +102,6 @@ export default {
       return v || ''
     }
 
-    /** 删本线映射（重置用）：优先内核明确方法，其次驱动里那张 Map（旧实现就是 sessions.delete） */
-    function forgetLine(chatKey) {
-      const d = bot.dsh || {}
-      if (typeof d.forget === 'function') return d.forget(chatKey)
-      if (typeof d.resetSession === 'function') return d.resetSession(chatKey)
-      if (typeof d.sessions?.delete === 'function') {
-        d.sessions.delete(chatKey)
-        d.saveSessions?.()
-      }
-    }
-
-    /** 重置时顺手清掉与本线绑定的内存态（新会话要重新拿首轮格式说明、群上文重新给基线、群记忆重新给首次指针） */
-    function clearLineState(chatKey) {
-      const st = bot.state?.get?.(chatKey)
-      if (!st) return
-      st.lastContextId = null
-      if (st._scratch) delete st._scratch['group-memory:seen']
-    }
-
-    /** 所有 QQ 线的 chatKey：契约没给"枚举全部线"的入口，按驱动可选形态探测 */
-    function lineKeys() {
-      const d = bot.dsh || {}
-      const keys = []
-      if (typeof d.sessions?.keys === 'function') keys.push(...d.sessions.keys())
-      else if (typeof d.listChatKeys === 'function') keys.push(...d.listChatKeys())
-      return [...new Set(keys.map(String))].filter((k) => /^(group|private):/.test(k))
-    }
-
     /**
      * 额度查询：**可选能力降级**。通用包里没有配额数据源；站点若通过 ops/适配层注入
      * `bot.core.usage.report()` 或 `bot.quotaReport()`，就转交它渲染，否则明确告诉用户未配置。
@@ -182,25 +154,12 @@ export default {
       },
     })
 
-    // ── /reset（主人）：**先归档旧会话、再删映射** ────────────────
+    // ── /reset（主人）：作废待处理消息、解绑并归档旧会话 ────────────────
     define('reset', {
       permission: 'master',
       description: '清空本聊天上下文（重新开始）',
       async run(ev) {
-        // 旧实现只删映射不归档 → 旧会话变"游离"永远留在侧栏（线上报过的问题）。
-        // 现在与「控制台 → 重置本群对话」一致；归档失败只 warn 并降级（照样重置这一轮）。
-        const oldSid = sessionOf(ev.chatKey)
-        let archived = false
-        if (oldSid && typeof bot.dsh?.archive === 'function') {
-          try {
-            await bot.dsh.archive(oldSid)
-            archived = true
-          } catch (e) {
-            bot.log.warn(`归档旧会话失败 (${oldSid}): ${e.message}`)
-          }
-        }
-        forgetLine(ev.chatKey)
-        clearLineState(ev.chatKey)
+        const { sessionId: oldSid, archived } = await bot.resetLine(ev)
         bot.log.info(`命令重置单条会话: ${ev.chatKey}（旧会话 ${oldSid || '无'}，已归档=${archived}）`)
         await reply(ev, oldSid
           ? `✅ 已清空上下文, 下次消息将开启全新会话${archived ? '（旧会话已归档）' : '（⚠️ 旧会话归档失败，仍留在侧栏）'}`
@@ -221,28 +180,10 @@ export default {
           ].join('\n'), 'resetall')
           return
         }
-        const keys = lineKeys()
-        const sids = [...new Set(keys.map((k) => sessionOf(k)).filter(Boolean))]
-        let archived = 0
-        if (typeof bot.dsh?.archive === 'function') {
-          for (const sid of sids) {
-            try {
-              await bot.dsh.archive(sid)
-              archived += 1
-            } catch (e) {
-              bot.log.warn(`归档旧会话失败 (${sid}): ${e.message}`)
-            }
-          }
-        }
-        for (const key of keys) {
-          forgetLine(key)
-          clearLineState(key)
-        }
-        // ⚠️ 旧实现还会扫"清过映射但会话仍留在侧栏"的游离 QQ 线会话（按 cwd 匹配）。
-        //    新契约没给 listSessions / archive 的整表接口 → 这里扫不到；📌 已报 Lead 补接口。
-        bot.log.info(`一键清空 QQ 线: ${keys.length} 条映射 / 归档 ${archived} 个会话`)
+        const { cleared, archived } = await bot.clearAllLines(ev)
+        bot.log.info(`一键清空 QQ 线: ${cleared} 条映射 / 归档 ${archived} 个会话`)
         await reply(ev, [
-          `✅ 已清空 ${keys.length} 条 QQ 线（群 + 私聊）`,
+          `✅ 已清空 ${cleared} 条 QQ 线（群 + 私聊）`,
           `旧会话已归档 ${archived} 个；下次消息开启全新对话`,
         ].join('\n'), 'resetall')
       },

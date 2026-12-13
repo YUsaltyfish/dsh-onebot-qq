@@ -72,19 +72,20 @@ test('建会话等待期间插话也计入本轮引用', async (t) => {
   assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=201\]/)
 })
 
-test('管线异步等待期间卸载：恢复后不重新创建合批定时器', async () => {
+test('封批准备异步等待期间卸载：恢复后不提交回合或重开等待槽', async () => {
   const h = await bootKernel({ config: { pacing: { merge: { enabled: true, waitMs: 30 } } } })
   let resume
   h.kernel.pipeline.use('before-turn', async () => { await new Promise((resolve) => { resume = resolve }) }, { order: 999 })
   let submits = 0
   const submit = h.kernel.pacing.submit
   h.kernel.pacing.submit = (...args) => { submits += 1; return submit(...args) }
-  const incoming = emitRaw(h.kernel, groupAtEvent({ text: '慢管线', messageId: 203 }))
-  await waitFor(() => resume, { label: '管线挂起' })
+  await emitRaw(h.kernel, groupAtEvent({ text: '慢管线', messageId: 203 }))
+  const batch = h.kernel.pacing.flush('group:20001')
+  await waitFor(() => resume, { label: '封批准备挂起' })
   h.dispose()
   resume()
-  await incoming
-  assert.equal(submits, 0)
+  await batch
+  assert.equal(submits, 1)
   assert.equal(h.ctx._prompts.length, 0)
 })
 

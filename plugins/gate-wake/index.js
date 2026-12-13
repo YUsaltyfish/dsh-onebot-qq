@@ -13,10 +13,8 @@
  *   · 唤醒顺序：**@本机 → 引用本机 → 关键词**。@ 优先，因为"@ 了还带正文"是最明确的呼叫。
  *   · 判"是不是在叫本机"看**内容**，不看 @ 的是谁（模型侧纪律见 QQ 线指令文件）——
  *     所以这里只做代码能判的：@ 段、被引发送者、唤醒词，不猜语义。
- *   · 纯 @ / 纯呼名 / 只引用但无正文 → **先回一句罐头话（callAck）秒回应答，然后照常唤醒**：
- *     后续正文由内核等待槽（`pacing.merge.waitMs`）并入同一轮，不再有单独的"接续窗口"
- *     （2026-11-04 改：窗口机制删除，统一由等待槽接住补发的正文）。但**纯 @ + 带引用**例外：
- *     引用本身就是"我在说这条"，直接按被引内容答，不先应答。
+ *   · 纯 @ / 纯呼名 / 只引用但无正文 → 先登记唤醒，再独立发送应答（callAck）。
+ *     后续正文由内核等待槽（`pacing.merge.waitMs`）并入同一轮。纯 @ + 带引用直接按被引内容回应。
  *   · **纯呼名不参与关键词冷却**：它不拦、也不写冷却时间戳 —— 两处沾一样就会出现
  *     "刚聊完再喊一声 + 补正文 → 整段没人应"。
  *   · 引用反查拿不到发送者 → 当**没叫本机**（宁可漏唤醒，也不越界插话）。
@@ -70,7 +68,7 @@ const configSchema = {
     type: 'int', default: 60000, unit: '秒', scale: 1000, group: '唤醒', label: '关键词冷却',
     hint: '同群命中唤醒词后这段时间内再命中只记日志（防刷屏）；纯呼名不参与冷却。',
   },
-  callAck: { type: 'bool', default: true, group: '唤醒', label: '被叫但没正文时先答应一声', hint: '开：有人只叫了它名字却没接着说事，先回一声「在」再等下文；关：安静等对方把话说完。' },
+  callAck: { type: 'bool', default: true, group: '唤醒', label: '被叫但没正文时答应一声', hint: '纯 @、纯呼名或只引用本机器人时，登记唤醒后单独回一句「在」。合批窗口从唤醒登记起算。' },
   pokeBack: {
     type: 'bool', default: true, group: '唤醒', label: '被戳回一句',
     hint: '有人戳一戳（双击头像）它时：开 = 回一句（从人设句池里挑）；关 = 完全不理。戳一戳不算唤醒，不会进模型、不花 token。',
@@ -196,7 +194,8 @@ async function quotedSenderOf(bot, ev) {
   if (ev._scratch?.quote?.senderId != null) return ev._scratch.quote.senderId
   if (!ev.replyToId) return null
   try {
-    const msg = await bot.onebot.msgById?.(ev.replyToId)
+    const cached = ev._scratch?.quotedMessage
+    const msg = await (cached?.id === ev.replyToId ? cached.task : bot.onebot.msgById?.(ev.replyToId))
     const uid = msg?.sender?.user_id ?? msg?.user_id
     if (uid != null) return uid
   } catch (e) {
@@ -252,35 +251,24 @@ function matchKeyword(bot, ev) {
   return wakeWordsOf(bot, ev.groupId).find((k) => text.includes(k)) || null
 }
 
-/**
- * "叫了本机但没正文" → 先答应一声（纯 @ / 纯呼名 / 只引用 三种入口共用）。
- * ⚠️ 直接发罐头句、**不走模型**：秒回且零 token；引用[对方那条呼叫消息]回复，看起来才像在应他；
- *    同一人同群 ACK_DEDUPE_MS 内只答应一次（防连点）。
- */
+/** 同群同一人从发送尝试开始去重，回执挂本条呼叫。 */
 async function ackCall(bot, ev, why) {
+  if (effective(bot, 'callAck') === false) return
   const scratch = scratchOf(bot, ev.chatKey)
   const key = `callAck:${ev.sender?.qq ?? ''}`
-  if (Date.now() - (scratch[key] || 0) < ACK_DEDUPE_MS) {
-    bot.log.debug(`${why}: ${ACK_DEDUPE_MS}ms 内已答应过, 不重复答应`)
+  if (inCooldown(scratch, key, ACK_DEDUPE_MS)) {
+    bot.log.debug(`${why}: ${ACK_DEDUPE_MS}ms 内已尝试应答`)
     return
   }
-  if (effective(bot, 'callAck') === false) return
-  scratch[key] = Date.now()
   const line = pickLine(bot, 'callAck', DEFAULT_ACK)
-  bot.log.debug(`${why}: 先答应一声「${line}」`)
-  // ⚠️ 必须走 deliver（唯一出站口）：脱敏/留档/引用定夺都在里面
+  bot.log.debug(`${why}: 发送呼叫应答「${line}」`)
   await bot.deliver(ev.chatKey, line, { replyTo: ev.messageId })
 }
 
-/**
- * 答应一声后照常唤醒（纯 @ / 纯呼名 / 只引用 三种入口共用）。
- * 2026-11-04 起不再开"接续窗口"：内核等待槽会把等待期内补发的正文并进同一轮；
- * 5 秒内没人补正文时仍正常开一轮（模型看群上文回答"先发正文再 @"的情况）。
- */
-async function ackThenWake(bot, ev, why, wake) {
-  await ackCall(bot, ev, why)
+function wakeWithAck(bot, ev, why, wake) {
   ev.wake = wake
-  bot.log.debug(`${why}: 已应答, 交给等待槽(${wake.kind})`)
+  // 由内核在唤醒登记后启动。后续唤醒钩子仍可拦截这条消息。
+  ev._scratch.callAck = () => ackCall(bot, ev, why)
 }
 
 /**
@@ -345,7 +333,9 @@ const RECALL_ASK = /撤回/
  */
 async function tryRecall(bot, ev) {
   if (!ev.replyToId || !RECALL_ASK.test(String(ev.text || ''))) return false
-  if (!(await isQuotingSelf(bot, ev))) {
+  const quotingSelf = await isQuotingSelf(bot, ev)
+  if (ev._scratch?.resetSignal?.aborted) return false
+  if (!quotingSelf) {
     bot.log.debug(`[撤回] ${ev.chatKey} rid=${ev.replyToId} 被引的不是本机消息 → 不管`)
     return false
   }
@@ -362,6 +352,7 @@ async function tryRecall(bot, ev) {
   // 适配器 recall() 返回 `{ok, msg}` 且**不抛错**（超时也包成 ok:false）；改成抛错的实现也一并认。
   try {
     const res = await bot.onebot.recall(ev.replyToId)
+    if (ev._scratch?.resetSignal?.aborted) return true
     const ok = res === true || res?.ok === true
     if (ok) {
       bot.log.info(`已撤回消息 (${ev.chatKey}, rid=${ev.replyToId})`)
@@ -371,6 +362,7 @@ async function tryRecall(bot, ev) {
       await bot.deliver(ev.chatKey, `🙅 ${recallFailureNote(res)}\u3000剩下还超时内的可以继续引用着撤～`)
     }
   } catch (e) {
+    if (ev._scratch?.resetSignal?.aborted) return true
     bot.log.warn(`[撤回] ${ev.chatKey} rid=${ev.replyToId} 请求异常：${String(e?.message || e).slice(0, 500)}`)
     await bot.deliver(ev.chatKey, `🙅 ${recallFailureNote({ raw: e?.message })}\u3000剩下还超时内的可以继续引用着撤～`)
   }
@@ -464,7 +456,7 @@ export default {
       if (notice && notice.type === 'notify' && notice.subType === 'poke') return handlePoke(bot, ev, notice)
 
       // 撤回：引用一条 + 说撤回
-      if (await tryRecall(bot, ev)) return
+      if (await tryRecall(bot, ev) || ev._scratch?.resetSignal?.aborted) return
 
       // 审批应答：挂起状态在内核，插件只负责"给内核一个优先处理的机会"。
       // 契约没定回调名 → 认 bot.onApprovalReply / bot.approval.handle；没有就跳过（消息照常往下走）。
@@ -502,8 +494,7 @@ export default {
       // ① @本机（最明确）
       if (ev.mentionedSelf) {
         if (!hasBody && !ev.replyToId) {
-          // 纯 @(无正文无引用)：先答应一声，再照常唤醒（后续正文由等待槽并进来）
-          return ackThenWake(bot, ev, '纯@(无正文)', { kind: 'at' })
+          return wakeWithAck(bot, ev, '纯@(无正文)', { kind: 'at' })
         }
         // 有正文直接答；纯 @ + 带引用也直接答 —— 引用本身就是"我在说这条"，
         // 把被引内容当正文回应（手册 §2.3）
@@ -512,8 +503,10 @@ export default {
       }
 
       // ② 引用本机消息 = 在跟本机说话（哪怕没 @）—— 靠**代码**反查被引发送者，引用别人的不算（不越界）
-      if (await isQuotingSelf(bot, ev)) {
-        if (!hasBody) return ackThenWake(bot, ev, '纯引用(无正文)', { kind: 'quote' })
+      const quotingSelf = await isQuotingSelf(bot, ev)
+      if (ev._scratch?.resetSignal?.aborted) return
+      if (quotingSelf) {
+        if (!hasBody) return wakeWithAck(bot, ev, '纯引用(无正文)', { kind: 'quote' })
         ev.wake = { kind: 'quote' }
         return
       }
@@ -524,7 +517,7 @@ export default {
         // 纯呼名：复用"纯 @"那套（开窗口等补正文），且**在冷却之前**、**不点冷却** ——
         // 否则"刚聊完再喊一声 + 补正文"整段没人应
         if (isNameOnlyCall(ev.text, keyword)) {
-          return ackThenWake(bot, ev, `纯呼名「${keyword}」(不参与冷却)`, { kind: 'keyword', keyword })
+          return wakeWithAck(bot, ev, `纯呼名「${keyword}」(不参与冷却)`, { kind: 'keyword', keyword })
         }
         const scratch = scratchOf(bot, ev.chatKey)
         const cdMs = msOf(effective(bot, 'keywordCooldownMs'))

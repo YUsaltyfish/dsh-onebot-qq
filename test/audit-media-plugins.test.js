@@ -845,7 +845,7 @@ test('imagegen 异步任务失败：把上游原因抛出、不重试', async (t
   assert.ok(h.sent.some((s) => s.kind === 'msg'), '插件自己如实代答一句失败说明')
 })
 
-test('imagegen 六种比例×1k/2k/4k、默认low与显式high、非法参数不提交', async (t) => {
+test('imagegen 六种比例×1k/2k/4k、显式high、非法参数不提交', async (t) => {
   const presets = { '1:1': [1024,1024], '16:9': [1536,864], '9:16': [864,1536], '3:4': [864,1152], '4:3': [1152,864], '21:9': [1568,672] }
   // 4K 不按 1K 翻倍，固定长边 3840（16:9 翻倍会到 6144x3456，出图过慢易被拒）
   const presets4k = { '1:1': '3840x3840', '16:9': '3840x2160', '9:16': '2160x3840', '3:4': '2880x3840', '4:3': '3840x2880', '21:9': '3840x1648' }
@@ -867,14 +867,45 @@ test('imagegen 六种比例×1k/2k/4k、默认low与显式high、非法参数不
   }
 })
 
-test('imagegen 质量档位：low/medium/high 均可显式透传', async (t) => {
-  for (const quality of ['low', 'medium', 'high']) {
+test('imagegen 质量档位：GPT-Image-2.6 原生六档均可显式透传', async (t) => {
+  for (const quality of ['auto', 'low', 'medium', 'high', 'xhigh', 'max']) {
     const h = await bootImagegen(t, { imagegen: { qualitySizeTiers: true }, credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } } })
     const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
     const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
     await tool.execute({ prompt: '猫', quality })
     assert.equal(JSON.parse(calls[0].opts.body).quality, quality)
   }
+})
+
+test('imagegen 默认画质：控制台值可透传，模型明确指定时优先', async (t) => {
+  const h = await bootImagegen(t, {
+    imagegen: { qualitySizeTiers: true, defaultQuality: 'xhigh' },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } },
+  })
+  const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  await tool.execute({ prompt: '猫' })
+  assert.equal(JSON.parse(calls[0].opts.body).quality, 'xhigh')
+
+  const h2 = await bootImagegen(t, {
+    imagegen: { qualitySizeTiers: true, defaultQuality: 'xhigh' },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } },
+  })
+  const calls2 = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  const tool2 = h2.ctx._registeredTools.get('mcp__qq__generate_image')
+  await tool2.execute({ prompt: '猫', quality: 'max' })
+  assert.equal(JSON.parse(calls2[0].opts.body).quality, 'max')
+})
+
+test('imagegen 默认画质不覆盖 extraBody 的显式质量字段', async (t) => {
+  const h = await bootImagegen(t, {
+    imagegen: { qualitySizeTiers: true, defaultQuality: 'xhigh', extraBody: '{"quality":"hd"}' },
+    credentials: { gptImage: { baseUrl: 'https://example.invalid/v1', apiKey: 'REPLACE_ME' } },
+  })
+  const calls = installFetchMock(t, () => jsonResponse({ data: [{ b64_json: PNG_B64 }] }))
+  const tool = h.ctx._registeredTools.get('mcp__qq__generate_image')
+  await tool.execute({ prompt: '猫' })
+  assert.equal(JSON.parse(calls[0].opts.body).quality, 'hd')
 })
 
 test('/draw 命令开关由配置热重载生效，无需重建子插件', async (t) => {
@@ -909,17 +940,58 @@ test('配置热重载同步适配器头像缓存目录与时长', async (t) => {
   assert.equal(h.kernel.onebot.avatarCacheHours, 3)
 })
 
-test('avatar 工具统一委托适配器按 QQ 号取头像', async (t) => {
+test('avatar 工具统一委托适配器按 QQ 号取头像（附图失败只退回路径）', async (t) => {
   const h = await bootImagegen(t)
   const tool = h.ctx._registeredTools.get('mcp__qq__avatar')
   const calls = []
   h.kernel.onebot.fetchAvatar = async (...args) => {
     calls.push(args)
-    return { ok: true, target: args[0], user: args[1] }
+    return { ok: true, target: args[0], user: args[1], path: '' }
   }
   const result = await tool.execute({ target: `group:${GROUP_ID}`, user: '奶茶' })
-  assert.deepEqual(calls, [[`group:${GROUP_ID}`, '奶茶']])
-  assert.deepEqual(result, { ok: true, target: `group:${GROUP_ID}`, user: '奶茶' })
+  assert.deepEqual(calls, [[`group:${GROUP_ID}`, '奶茶', { fresh: false }]])
+  assert.deepEqual(result, { ok: true, target: `group:${GROUP_ID}`, user: '奶茶', path: '' })
+  assert.equal('image' in result, false, '没有附件服务时不给图片，也不留内部字段')
+})
+
+test('avatar 工具 refresh:true 跳过缓存重新下载', async (t) => {
+  const h = await bootImagegen(t)
+  const tool = h.ctx._registeredTools.get('mcp__qq__avatar')
+  const calls = []
+  h.kernel.onebot.fetchAvatar = async (...args) => {
+    calls.push(args)
+    return { ok: true, path: '' }
+  }
+  await tool.execute({ target: `group:${GROUP_ID}`, user: '奶茶', refresh: true })
+  assert.deepEqual(calls.at(-1)[2], { fresh: true })
+})
+
+test('avatar 结果把头像图片本身交给模型（附件服务在时）', async (t) => {
+  const h = await bootImagegen(t)
+  const file = path.join(h.dataDir, 'avatar-test.png')
+  fs.writeFileSync(file, PNG)
+  h.kernel.onebot.fetchAvatar = async () => ({
+    ok: true, user_id: 123456789, name: '奶茶', path: file, url: 'https://example.invalid/a.jpg', cached: false, bytes: PNG.length,
+  })
+  const saved = []
+  h.ctx._services.set('attachments', {
+    async saveImage(input) {
+      saved.push(input)
+      return { attachmentId: 'att-avatar-1', mediaType: input.mediaType, bytes: input.data.length, width: 1, height: 1, name: input.name }
+    },
+  })
+  const tool = h.ctx._registeredTools.get('mcp__qq__avatar')
+  const result = await tool.execute({ target: `group:${GROUP_ID}`, user: '奶茶' })
+  assert.equal(result.image?.attachmentId, 'att-avatar-1', '工具结果里带附件引用')
+  assert.equal('imageFile' in result, false, 'imageFile 是内核内部字段，不交给模型')
+  assert.deepEqual(saved.map((s) => s.mediaType), ['image/png'])
+  assert.equal(saved[0].name, 'avatar-test.png')
+
+  const content = tool.output.render({}, result)
+  assert.deepEqual(content.map((block) => block.type), ['text', 'image'], '模型拿到文本 + 图片')
+  assert.equal(content[1].attachment.attachmentId, 'att-avatar-1')
+  assert.match(content[0].text, /已附图/)
+  assert.doesNotMatch(content[0].text, /base64|iVBORw0KGgo/, '文本里不带图片内容')
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1154,6 +1226,17 @@ test('imagegen 额外字段：控制台「生图」页有该项（text 多行框
   assert.equal(c.value, '')
 })
 
+test('imagegen 默认画质：控制台是可手填输入框，并提供 GPT-Image-2.6 六档建议', async (t) => {
+  const h = await bootImagegen(t)
+  const { collectSchema } = await import('../admin/schema.js')
+  const schema = collectSchema(h.kernel, h.raw)
+  const c = (schema.controls || []).find((x) => x.key === 'imagegen.defaultQuality')
+  assert.ok(c, '控制台应有 imagegen.defaultQuality')
+  assert.equal(c.type, 'str')
+  assert.deepEqual(c.suggestions, ['auto', 'low', 'medium', 'high', 'xhigh', 'max'])
+  assert.equal(c.value, '')
+})
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 图片清单：不再每轮塞正文（2026-10-26 主人要求），改成按需工具 list_images
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1271,4 +1354,3 @@ test('imagegen 参考图：名字选错 → 报错里回图库清单（判断交
   const ok = await tool.execute({ prompt: '改成黑猫', image: '大肥鱼_三视图.jpg', target: `group:${GROUP_ID}` })
   assert.equal(ok.ok, true)
 })
-

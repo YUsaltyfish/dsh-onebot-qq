@@ -1431,16 +1431,7 @@ export function createAdminEndpoints({ kernel = {}, configPath = '', dataDir = '
       if (!/^(group|private):\d{1,12}$/.test(chat)) {
         throw new Error(`reset-session 需要 chat（形如 group:123456 或 private:123456），收到 ${JSON.stringify(payload.chat)}`)
       }
-      const sessionId = sessionIdOf(kernel, chat)
-      let archived = false
-      if (sessionId && typeof kernel?.dsh?.archive === 'function') {
-        try {
-          await kernel.dsh.archive(sessionId)
-          archived = true
-        } catch (e) { warn(`归档旧会话失败 (${sessionId}): ${e.message}`) }
-      }
-      const forget = kernel?.dsh?.forgetSession || kernel?.dsh?.forget || kernel?.dsh?.resetSession
-      if (typeof forget === 'function') forget.call(kernel.dsh, chat)
+      const { sessionId, archived } = await kernel.resetLine(chat)
       return {
         ok: true, id, chat, sessionId: sessionId || null, archived,
         message: sessionId

@@ -127,12 +127,13 @@ test('6b. fetchGroupContext 锚点倒查：截止到唤醒消息之前，并排�
   const chatKey = `group:${GROUP_ID}`
   h.kernel.state.get(chatKey).lastContextId = 21
   const ev = { chatKey, groupId: GROUP_ID, messageId: 23, _scratch: { mergedIds: [23, 24, 25] } }
-  const block = await h.kernel.dsh.fetchGroupContext(ev, 5)
+  const { block, cursor } = await h.kernel.dsh.fetchGroupContextDetailed(ev, 5)
   assert.ok(block.includes('旧二'), '水位之后、唤醒之前的上文要给')
   assert.equal(block.includes('唤醒正文'), false, '唤醒消息本身是当前正文，不进上文')
   assert.equal(block.includes('后随一'), false, '合并进正文的消息不能重复出现在上文')
   assert.equal(block.includes('后随二'), false)
-  assert.equal(h.kernel.state.get(chatKey).lastContextId, 25, '水位推进到合并的最后一条')
+  assert.equal(cursor.id, '25', '候选游标指向合批的最后一条')
+  assert.equal(h.kernel.state.get(chatKey).lastContextId, 21, '拉取快照不提交水位')
 })
 
 test('7. syncSessionTitles：标题同步成「群名 (群号)」；失败不中断', async (t) => {

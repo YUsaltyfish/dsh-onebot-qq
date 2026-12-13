@@ -222,24 +222,50 @@ export function createPacing({ log = console, state, clock = null, random = Math
   const replyTurns = new WeakSet()
   const replyTurnIds = new Set()
   const notifyTiming = onTimingStateChange || onPrivateStateChange
+  let timingBatchDepth = 0
+  let timingDirty = false
+  const recoveryInitializedKeys = new Set()
+  const recoveryCandidates = new Set()
   // Only timing metadata crosses the persistence boundary, never ChatState/text/session mappings.
   for (const [key, saved] of Object.entries(timingState || privateState || {})) {
     if (!/^(private|group):\d{1,12}$/.test(key) || !saved || typeof saved !== 'object') continue
-    timings.set(key, Object.fromEntries(['baselineAt', 'lastInboundAt', 'lastOutboundAt', 'unanswered', 'nextAt']
-      .map((k) => [k, saved[k] === null && k === 'nextAt' ? null : Math.max(0, num(saved[k], 0))])))
+    const timing = Object.fromEntries(['baselineAt', 'lastInboundAt', 'lastOutboundAt', 'unanswered', 'nextAt']
+      .map((k) => [k, saved[k] === null && k === 'nextAt' ? null : Math.max(0, num(saved[k], 0))]))
+    if (saved.recovery === true) timing.recovery = true
+    timings.set(key, timing)
   }
 
   function timingStateSnapshot() {
-    return Object.fromEntries([...timings].map(([key, timing]) => [key,
-      Object.fromEntries(['baselineAt', 'lastInboundAt', 'lastOutboundAt', 'unanswered', 'nextAt'].map((field) => [field, timing[field]]))]))
+    return Object.fromEntries([...timings].map(([key, timing]) => {
+      const saved = Object.fromEntries(['baselineAt', 'lastInboundAt', 'lastOutboundAt', 'unanswered', 'nextAt']
+        .map((field) => [field, timing[field]]))
+      if (timing.recovery === true) saved.recovery = true
+      return [key, saved]
+    }))
   }
 
-  function timingChanged() {
+  function flushTimingChange() {
     if (typeof notifyTiming !== 'function') return
     try {
       Promise.resolve(notifyTiming(timingStateSnapshot()))
         .catch((e) => log.error(`[主动接话] 计时保存失败: ${e.message}`))
     } catch (e) { log.error(`[主动接话] 计时保存失败: ${e.message}`) }
+  }
+
+  function timingChanged() {
+    if (timingBatchDepth) { timingDirty = true; return }
+    flushTimingChange()
+  }
+
+  function batchTimingChanges(fn) {
+    timingBatchDepth += 1
+    try { return fn() } finally {
+      timingBatchDepth -= 1
+      if (!timingBatchDepth && timingDirty) {
+        timingDirty = false
+        flushTimingChange()
+      }
+    }
   }
 
   function timingOf(key) {
@@ -398,14 +424,26 @@ export function createPacing({ log = console, state, clock = null, random = Math
     return next.endAt + Math.min(daylightMs - 1, Math.max(1, (candidate - q.endAt) % daylightMs))
   }
 
-  function setNext(key, nextAt) {
+  function setNext(key, nextAt, recovery = false) {
     const o = opp.get(key) || { dueAt: null, windowUntil: 0, fired: 0, missed: 0 }
     o.dueAt = nextAt
     o.windowUntil = 0
     opp.set(key, o)
-    timingOf(key).nextAt = nextAt
+    const timing = timingOf(key)
+    timing.nextAt = nextAt
+    if (recovery) {
+      timing.recovery = true
+      recoveryCandidates.add(key)
+    } else {
+      delete timing.recovery
+      recoveryCandidates.delete(key)
+    }
     timingChanged()
     return o
+  }
+
+  function setRecoveryNext(key, nextAt) {
+    return setNext(key, nextAt, true)
   }
 
   function schedule(key, from = nowMs()) {
@@ -420,7 +458,10 @@ export function createPacing({ log = console, state, clock = null, random = Math
     if (o.dueAt !== null) {
       const target = current.active && o.dueAt <= now ? now : o.dueAt
       const nextAt = daytimeTarget(key, target)
-      if (nextAt !== o.dueAt) setNext(key, nextAt)
+      if (nextAt !== o.dueAt) {
+        const recovery = timingOf(key).recovery === true || recoveryCandidates.has(key)
+        setNext(key, nextAt, recovery)
+      }
     }
     return current.active
   }
@@ -434,8 +475,12 @@ export function createPacing({ log = console, state, clock = null, random = Math
     let o = opp.get(chatKey)
     if (!o) {
       const t = timingOf(chatKey)
-      o = t.nextAt === null || t.nextAt > 0 ? setNext(chatKey, t.nextAt) : schedule(chatKey)
+      if (t.nextAt === null || t.nextAt > 0) {
+        o = { dueAt: t.nextAt, windowUntil: 0, fired: 0, missed: 0 }
+        opp.set(chatKey, o)
+      } else o = schedule(chatKey)
     }
+    if (timingOf(chatKey).recovery === true) recoveryCandidates.add(chatKey)
     deferQuietOpportunity(chatKey, o, nowMs())
     return o
   }
@@ -491,8 +536,10 @@ export function createPacing({ log = console, state, clock = null, random = Math
     while (fired.length > 30) fired.shift()
     log.info(`[主动接话] ${chatKey} 起念（${reason === 'silence' ? '冷场找话' : '话题合适'}，兴趣分 ${(Number(score) * 100).toFixed(0)}%）`)
     if (typeof onProactiveTurn !== 'function') return
+    const signal = state.get(chatKey).resetController?.signal
     Promise.resolve()
       .then(() => {
+        if (signal?.aborted) return
         if (isQuietTime()) { deferQuietOpportunity(chatKey, o, nowMs()); return }
         return onProactiveTurn(payload)
       })
@@ -626,9 +673,10 @@ export function createPacing({ log = console, state, clock = null, random = Math
       const quoteTo = cf.quoteLastHuman ? (last?.id ?? null) : null
       log.info(`[连续对话] ${key} 起念（续聊分 ${(p * 100).toFixed(0)}%，新消息 ${humans.length} 条，第 ${c.chain}/${num(cf.maxPerChain, 1)} 次${quoteTo ? '，引用 ' + quoteTo : ''}）`)
       if (typeof onProactiveTurn === 'function') {
+        const signal = state.get(key).resetController?.signal
         Promise.resolve()
           .then(() => {
-            if (isQuietTime()) return
+            if (signal?.aborted || isQuietTime()) return
             return onProactiveTurn({ chatKey: key, groupId: c.gid, isGroup: true, userId: null,
               silenceMs: Math.max(0, now - Number(state.get(key).lastInboundAt || 0)), unanswered: 0,
               reason: 'continuation', score: p, humanMsgs: humans.length, quoteTo })
@@ -638,6 +686,20 @@ export function createPacing({ log = console, state, clock = null, random = Math
       // 默认只检查一次：起过就结束；要再续必须等新的真人唤醒
       if (c.chain >= num(cf.maxPerChain, 1)) cont.delete(key)
       else c.dueAt = now + num(cf.delayMs, 120000)
+    }
+  }
+
+  function spaceRecoveryTargets(now, dispatchedKey) {
+    const pending = [...recoveryCandidates]
+      .filter((key) => key !== dispatchedKey && allowed(key))
+      .map((key) => ({ key, dueAt: oppOf(key).dueAt }))
+      .filter((item) => Number.isFinite(item.dueAt))
+      .sort((a, b) => a.dueAt - b.dueAt || a.key.localeCompare(b.key))
+    let previous = now
+    for (const item of pending) {
+      const nextAt = Math.max(item.dueAt, previous + 60000)
+      if (nextAt !== item.dueAt) setRecoveryNext(item.key, nextAt)
+      previous = nextAt
     }
   }
 
@@ -653,6 +715,12 @@ export function createPacing({ log = console, state, clock = null, random = Math
       ...[...allowedGroups()].map((id) => [`group:${id}`, id]),
       ...allowedPrivateIds().map((id) => [`private:${id}`, id]),
     ]
+    targets.sort((a, b) => {
+      const ar = recoveryCandidates.has(a[0]), br = recoveryCandidates.has(b[0])
+      if (ar !== br) return ar ? -1 : 1
+      if (ar) return oppOf(a[0]).dueAt - oppOf(b[0]).dueAt || a[0].localeCompare(b[0])
+      return 0
+    })
     for (const [key, id] of targets) {
       const privateChat = isPrivate(key)
       if (!privateChat && now - Number(state.get(key).lastInboundAt || 0)
@@ -661,6 +729,16 @@ export function createPacing({ log = console, state, clock = null, random = Math
       const o = ensureWindow(key, now)
       if (!o) continue
       o.windowUntil = now // 立即用掉窗口，避免下个 tick 重复
+      const recovering = recoveryCandidates.has(key)
+      if (recovering) {
+        // 先把后续目标的最早时刻写入同一份状态，再消费当前机会。
+        // 停机期间经过多个到期点时，也保持真实启动间隔至少一分钟。
+        batchTimingChanges(() => {
+          spaceRecoveryTargets(now, key)
+          fire(key, id, 'silence', 1)
+        })
+        continue
+      }
       fire(key, id, 'silence', 1)
     }
   }
@@ -708,18 +786,24 @@ export function createPacing({ log = console, state, clock = null, random = Math
    *   · 机器人正在回复时：唤醒直接交给 serialize 排队（不合批、不等待）。
    * @param {object} ev 已唤醒事件（ev.wake 有值）
    * @param {(ev:object)=>Promise} run 真正执行的入口
+   * @param {(events:object[], merge:Function)=>Promise} [prepare] 封批后的准备与准入
    */
-  function submit(ev, run) {
+  function submit(ev, run, prepare) {
     const c = cfg.merge
     const kind = ev?.wake?.kind
     // 主动接话轮与入群欢迎轮是"系统自己发起的轮"，不和群友消息合批
-    if (!c.enabled || !ev || kind === 'proactive' || kind === 'welcome') return run(ev)
+    if (!ev) return run(ev)
     const key = String(ev.chatKey)
+    const direct = () => prepare ? prepare([ev], () => ev) : run(ev)
+    if (!c.enabled || kind === 'proactive' || kind === 'welcome') {
+      flush(key)
+      return direct()
+    }
     if (isBusy(key)) {
       // 忙时不合批（直接排队）。但已经攒着等待槽的唤醒必须**先发车**再走这条，
       // 否则后到的唤醒会插队先入站（A 等 5 秒、B 立刻跑 → 回答顺序颠倒）。
       if (slots.has(key)) flush(key)
-      return run(ev)
+      return direct()
     }
     let slot = slots.get(key)
     if (slot && ev.isGroup) {
@@ -733,14 +817,18 @@ export function createPacing({ log = console, state, clock = null, random = Math
     }
     slot.evs.push(ev)
     slot.run = run
+    slot.prepare = prepare
     if (slot.timer) clearTimeout(slot.timer)
     const wait = Math.max(0, num(c.waitMs, 5000))
-    if (wait <= 0) {
-      flush(key)
-      return undefined
-    }
-    slot.timer = setTimeout(() => flush(key), wait)
-    slot.timer.unref?.()
+    if (wait <= 0) return flush(key)
+    const timeout = setTimeout(() => {
+      // 定时器只登记封批。已到达的同线消息先完成节奏决策，准入仍在入站队列外。
+      const seal = () => { if (slots.get(key)?.timer === timeout) flush(key) }
+      if (state.serializeIngress) state.serializeIngress(key, seal)
+      else seal()
+    }, wait)
+    slot.timer = timeout
+    timeout.unref?.()
     return undefined
   }
 
@@ -756,16 +844,39 @@ export function createPacing({ log = console, state, clock = null, random = Math
     return true
   }
 
-  /** 到点（或群聊被新唤醒顶掉）时把槽里的一批并成一条事件，交给最近一次提交的 run */
-  function flush(key) {
-    const slot = slots.get(String(key))
+  function takeSlot(key) {
+    const slot = slots.get(key)
     if (!slot) return
-    slots.delete(String(key))
+    slots.delete(key)
     if (slot.timer) clearTimeout(slot.timer)
-    const evs = slot.evs.filter(Boolean)
+    return slot
+  }
+
+  /** 封批并在当前调用栈登记回合。准备完成后，merge 用源消息的最终内容拼正文和附件。 */
+  function flush(chatKey) {
+    const key = String(chatKey)
+    const slot = takeSlot(key)
+    if (!slot) return
+    const evs = slot.evs
+    const ids = evs.flatMap((ev) => ev.messageId == null ? [] : [String(ev.messageId)])
+    for (const ev of evs) {
+      ev._scratch ||= {}
+      ev._scratch.mergedIds = ids
+    }
+    const loadImages = cfg.merge.loadImages !== false
+    const merge = (events = evs) => mergeBatch(events, loadImages, slot.at)
+    const onError = (e) => log.error(`[合批] 执行失败 ${key}: ${e.stack || e.message}`)
+    try {
+      const task = slot.prepare ? slot.prepare(evs, merge) : slot.run(merge())
+      return Promise.resolve(task).catch(onError)
+    } catch (e) {
+      onError(e)
+    }
+  }
+
+  function mergeBatch(evs, loadImages, openedAt) {
     const base = evs[0]
-    if (!base) return
-    if (!base._scratch || typeof base._scratch !== 'object') base._scratch = {}
+    base._scratch ||= {}
     if (evs.length > 1) {
       // 正文 = 唤醒消息 + 后续各条 `[昵称(QQ:号)]: 内容`（正文留图占位，附件另收）
       const lines = evs.slice(1).map(mergedLine).filter(Boolean)
@@ -779,7 +890,7 @@ export function createPacing({ log = console, state, clock = null, random = Math
       base.hint = hints
       // Snapshot before changing base: never retain a reference back to the event itself.
       // Loading and final attachment-number/source hints belong to the kernel loader.
-      const selected = cfg.merge.loadImages === false ? [base] : evs
+      const selected = loadImages ? evs : [base]
       const imageEvents = selected.map((e) => ({
         sender: { qq: e.sender?.qq ?? null, name: e.sender?.name || '', card: e.sender?.card || '' },
         messageId: e.messageId ?? null,
@@ -809,11 +920,11 @@ export function createPacing({ log = console, state, clock = null, random = Math
       base._scratch.mergedIsMaster = evs.every((e) => e.sender?.isMaster === true)
       if (base.turnCtx) base.turnCtx.isMaster = base._scratch.mergedIsMaster
       base._scratch.mergedCount = evs.length
-      log.info(`[合批] ${key} ${evs.length} 条 → 1 轮（等 ${Math.max(0, nowMs() - slot.at)}ms, ${base.isGroup ? '群聊' : '私聊'}）`)
+      log.info(`[合批] ${base.chatKey} ${evs.length} 条 → 1 轮（等 ${Math.max(0, nowMs() - openedAt)}ms, ${base.isGroup ? '群聊' : '私聊'}）`)
     }
     // 合并进来的消息 id：群上文拉取要排除它们（否则同一句话出现两遍）
-    base._scratch.mergedIds = evs.map((e) => e.messageId).filter((v) => v !== null && v !== undefined)
-    Promise.resolve(slot.run(base)).catch((e) => log.error(`[合批] 执行失败 ${key}: ${e.stack || e.message}`))
+    base._scratch.mergedIds = evs.flatMap((ev) => ev.messageId == null ? [] : [String(ev.messageId)])
+    return base
   }
 
   // ── 配置 / 状态 ─────────────────────────────────────────────
@@ -828,16 +939,37 @@ export function createPacing({ log = console, state, clock = null, random = Math
       if (!proactiveEnabled() || !cfg.reply.continuation.enabled || !allow.has(String(chain.gid))) cont.delete(key)
     }
     for (const key of [...opp.keys()]) {
-      if (!allowed(key)) opp.delete(key)
+      if (!allowed(key)) { opp.delete(key); recoveryCandidates.delete(key); recoveryInitializedKeys.delete(key) }
     }
     for (const key of [...rings.keys()]) {
       if (!allow.has(key.replace(/^group:/, ''))) rings.delete(key)
     }
-    for (const key of [...allowedGroups()].map((id) => `group:${id}`).concat(allowedPrivateIds().map((id) => `private:${id}`))) {
-      if (changed) schedule(key)
-      else oppOf(key)
-    }
-    deferQuietOpportunities(nowMs())
+    batchTimingChanges(() => {
+      const now = nowMs()
+      const targets = [...allowedGroups()].map((id) => `group:${id}`).concat(allowedPrivateIds().map((id) => `private:${id}`))
+      const recover = proactiveEnabled() && silenceOn()
+      if (!recover) recoveryInitializedKeys.clear()
+      const overdue = []
+      for (const key of targets) {
+        const firstVisit = !recoveryInitializedKeys.has(key)
+        if (changed) { schedule(key); recoveryInitializedKeys.add(key); continue }
+        const o = oppOf(key)
+        recoveryInitializedKeys.add(key)
+        if (!recover || !firstVisit || recoveryCandidates.has(key) || o.dueAt == null || o.dueAt <= 0 || o.dueAt > now) continue
+        // deferQuietOpportunity runs before this check, so an expired night opportunity
+        // remains deferred to the next daylight period instead of joining the recovery queue.
+        overdue.push({ key, dueAt: o.dueAt })
+      }
+      if (recover) {
+        overdue.sort((a, b) => a.dueAt - b.dueAt || a.key.localeCompare(b.key))
+        let previous = now
+        for (const target of overdue) {
+          previous += sample(60000, 120000)
+          setRecoveryNext(target.key, previous)
+        }
+      }
+      deferQuietOpportunities(now)
+    })
     // 开关热更新：开了就装调度，关了就连定时器一起停（不空跑）
     const needsTimer = proactiveEnabled() && (silenceOn() || cfg.reply.continuation.enabled)
     if (needsTimer && !timer && onProactiveTurn) start()
@@ -927,6 +1059,12 @@ export function createPacing({ log = console, state, clock = null, random = Math
     noteWake, noteReplySent, // 连续对话的两个钩子（内核在唤醒/出站时调）
     markProactiveSent: markSent,
     submit, collect, flush,
+    discard: (chatKey) => {
+      const key = String(chatKey)
+      takeSlot(key)
+      cont.delete(key)
+    },
+    busy,
     consider,
     interestFor,
     proactiveEnabled, isQuietTime, allowedGroupIds, allowedPrivateIds, timingStateSnapshot,

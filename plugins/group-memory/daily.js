@@ -120,6 +120,12 @@ function parseMemory(raw) {
   return { ...data, legacy }
 }
 
+function readFooter(raw) {
+  const match = META.exec(raw)
+  if (!match) return {}
+  try { return JSON.parse(match[1]) ?? {} } catch { return {} }
+}
+
 function renderMemory(doc) {
   const lines = [doc.legacy || '# 对话记忆', '', BEGIN]
   for (const section of sections) {
@@ -130,15 +136,18 @@ function renderMemory(doc) {
   }
   const body = lines.join('\n')
   const renderHash = hash(body.slice(body.indexOf(BEGIN)).trimEnd())
-  // 页脚只存最小溯源（id/分节/时间）；正文与来源回执都不再抄一份，文件体积降到接近正文大小。
   const meta = doc.entries.map(({ id, section, updatedAt, expiresAt, text }) => ({ id, section, updatedAt, expiresAt, h: hash(text).slice(0, 8) }))
-  lines.push('', `<!-- qq-memory-v1:${JSON.stringify({ entries: meta, nextId: nextNumericId(doc), renderHash })} -->`, '')
+  const footer = {
+    entries: meta, nextId: nextNumericId(doc), renderHash, lastBatchId: doc.lastBatchId,
+    // 旧版来源 ID 随下一次提交迁入进度文件，期间保存正文时保留。
+    processed: doc.processed?.length ? doc.processed : undefined,
+  }
+  lines.push('', `<!-- qq-memory-v1:${JSON.stringify(footer)} -->`, '')
   return lines.join('\n')
 }
 
 /**
- * 控制台保存 / 每日整理共用的归一化：只接受可见正文，重新生成页脚（条目、nextId、renderHash）。
- * 保留旧条目字段（sourceIds/时间/到期）；新行若没带 id 就分配下一个数字。
+ * 控制台按可见正文重新生成页脚，提交批次号取自保存前的文件。
  */
 export function normalizeManagedDocument(content, previousRaw = '') {
   const text = String(content ?? '').replace(META, '').trimEnd()
@@ -148,18 +157,17 @@ export function normalizeManagedDocument(content, previousRaw = '') {
   if (!prevManaged && !incomingManaged) return text
   const visible = incomingManaged ? text.slice(text.indexOf(BEGIN)) : text
   const legacy = incomingManaged ? text.slice(0, text.indexOf(BEGIN)).trimEnd() : ''
-  const previous = (() => {
-    const m = META.exec(String(previousRaw ?? ''))
-    if (!m) return { entries: [], processed: [] }
-    try { return JSON.parse(m[1]) } catch { return { entries: [], processed: [] } }
-  })()
+  const previous = readFooter(String(previousRaw ?? ''))
   const entries = parseVisibleEntries(visible, Array.isArray(previous.entries) ? previous.entries : [])
   // 删掉的 id 不会回来；nextId 继续递增。
   const nextId = Math.max(
     nextNumericId({ entries, nextId: previous.nextId }),
     ...entries.map((e) => (Number(e.id) || 0) + 1),
   )
-  return renderMemory({ legacy, entries, processed: [], nextId })
+  return renderMemory({
+    legacy, entries, nextId, lastBatchId: previous.lastBatchId,
+    processed: Array.isArray(previous.processed) ? previous.processed : [],
+  })
 }
 
 /** 模型读取用：去掉页脚与条目编号/时间，只留正文。 */
@@ -224,7 +232,12 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
   const dailyTime = () => String(cfg.accumulateDailyTime || '04:00')
   const enabled = () => cfg.accumulateEnabled !== false
   const recentDays = () => Math.max(1, Number(cfg.accumulateRecentDays) || 14)
-  const save = () => { if (!stateError) writeJsonFileSync(stateFile(), state) }
+  const save = (next = state) => {
+    if (stateError) return
+    writeJsonFileSync(stateFile(), next)
+    state = next
+  }
+  const saveGroup = (key, group) => save({ ...state, groups: { ...state.groups, [key]: group } })
   function configureSchedule() {
     const signature = `${dailyTime()}@${timezone()}`
     try {
@@ -240,6 +253,7 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
   let running = null, active = null, timer = null, stopped = false
   const fileOf = (key) => key.startsWith('private:') ? path.join(memoryDirOf(), 'private', `${key.slice(8)}.md`) : path.join(memoryDirOf(), `${key}.md`)
   const rawOf = (key) => { try { return fs.readFileSync(fileOf(key), 'utf8').replace(/^\uFEFF/, '') } catch (e) { if (e.code === 'ENOENT') return ''; throw e } }
+  const memoryLocation = () => path.relative(dataDirOf(), memoryDirOf()).split(path.sep).join('/')
   const archiveDir = () => bot.core?.archive?.dir || path.join(dataDirOf(), 'logs', 'qq_chat')
   function archives() {
     const chats = new Map()
@@ -273,12 +287,40 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
     }
     return chats
   }
-  function commit(key, original, text) {
-    if (rawOf(key) !== original) throw new Error('Memory revision changed during task; pending retry (manual edit preserved)')
+  function commit(key, original, text, receipt) {
+    if ((receipt && receipt.directory !== memoryLocation()) || rawOf(key) !== original) {
+      throw new Error('Memory revision changed during task; pending retry (manual edit preserved)')
+    }
     const cap = Math.max(1000, Number(maxBytesOf?.()) || 24000)
-    // Metadata is provenance, not visible memory; budget visible text separately, never trim entries.
     if (Buffer.byteLength(text.replace(META, ''), 'utf8') > cap) throw new Error('Memory exceeds maxBytes; pending manual compaction')
+    if (text.trimEnd() === original.trimEnd()) return
+    // 先持久化待提交记录，再原子替换正文和页脚。
+    if (receipt) saveGroup(key, { ...state.groups[key], pendingCommit: receipt })
     writeMemoryDocument({ dir: memoryDirOf(), key, file: fileOf(key), original, text, keep: Number(cfg.accumulateRetainRevisions ?? 20), onInvalidate: () => invalidateMemoryOf?.(key) })
+  }
+
+  function acknowledge(key, { sourceIds, digestedAt }) {
+    const { pendingCommit, ...group } = state.groups[key] ?? {}
+    group.seen = [...new Set([...(group.seen || []), ...sourceIds])]
+    group.digestedAt = Math.max(group.digestedAt || 0, digestedAt)
+    saveGroup(key, group)
+  }
+
+  function recoverPending(key, receipt) {
+    if (!/^(?:private:)?\d{4,12}$/.test(key) || receipt.directory !== memoryLocation()
+      || typeof receipt.batchId !== 'string' || !receipt.batchId
+      || !Array.isArray(receipt.sourceIds) || !Number.isFinite(receipt.digestedAt)) return 'conflict'
+    const raw = rawOf(key)
+    if (raw.includes(BEGIN) && readFooter(raw).lastBatchId === receipt.batchId) {
+      acknowledge(key, receipt)
+      return 'committed'
+    }
+    if (hash(raw) === receipt.originalHash) {
+      const { pendingCommit, ...group } = state.groups[key]
+      saveGroup(key, group)
+      return 'retry'
+    }
+    return 'conflict'
   }
   function submit(args) {
     if (!active || stopped) throw new Error('No active isolated daily memory task')
@@ -286,10 +328,20 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
     const target = active.key.startsWith('private:') ? active.key : `group:${active.key}`
     if (args?.target !== target) throw new Error('Only this isolated task target may be submitted')
     if (active.submitted) return { ok: true, duplicate: true, target }
+    const pending = state.groups[active.key]?.pendingCommit
+    if (pending) {
+      if (pending.batchId !== active.batchId) throw new Error('Memory batch receipt needs review')
+      const recovered = recoverPending(active.key, pending)
+      if (recovered === 'conflict') throw new Error('Memory batch receipt needs review')
+      if (recovered === 'committed') {
+        active.submitted = true
+        return { ok: true, duplicate: true, target }
+      }
+    }
     const operations = typeof args.operations === 'string' ? JSON.parse(args.operations) : args.operations
     if (!Array.isArray(operations)) throw new Error('Submit operations as a JSON array string; [] means no new memory')
     const next = applyOperations(active.doc, operations, active.sources, Date.now(), recentDays())
-    next.processed = [...new Set([...next.processed, ...active.sources])]
+    next.processed = []
     const text = renderMemory(next)
     // 预算是「记忆文件本体」：超了先退回让模型压缩，不落盘、不推进进度。
     const cap = Math.max(1000, Number(maxBytesOf?.()) || 24000)
@@ -298,14 +350,18 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
       active.overflow = bytes
       return { ok: true, target, overflow: true, bytes, cap, message: `记忆将达 ${bytes} 字节，超过上限 ${cap}；本轮不落盘，将再压缩一次` }
     }
-    // Embed receipt in the same atomic document write: restart after commit cannot apply twice.
-    commit(active.key, active.original, text)
-    const group = state.groups[active.key] ||= {}
-    group.seen = [...new Set([...(group.seen || []), ...active.sources])]
-    group.digestedAt = Math.max(group.digestedAt || 0, ...active.rows.map((r) => Number(r.ts)))
-    active.submitted = true
+    const receipt = {
+      batchId: active.batchId,
+      directory: active.directory,
+      originalHash: hash(active.original),
+      sourceIds: [...new Set([...active.doc.processed, ...active.sources])],
+      digestedAt: Math.max(...active.rows.map((row) => Number(row.ts))),
+    }
     active.changed = operations.length > 0 || next.entries.length !== active.doc.entries.length
-    save()
+    const document = text.trimEnd() === active.original.trimEnd() ? text : renderMemory({ ...next, lastBatchId: receipt.batchId })
+    commit(active.key, active.original, document, receipt)
+    acknowledge(active.key, receipt)
+    active.submitted = true
     return { ok: true, target, operations: operations.length, message: operations.length ? 'Memory operations applied' : 'No new memory; progress committed' }
   }
   /** 把一批互动切成小块：像人一样一段一段回忆，避免长上下文被一句总结带过。 */
@@ -345,19 +401,22 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
   /** 跑一个会话的全部待处理互动（逐块提交，成功一块推进一块）。 */
   async function handleChat(key, map, result) {
     const interactions = selectInteractions([...map.values()].sort((a, b) => a.ts - b.ts), key.startsWith('private:'))
-    let initial = parseMemory(rawOf(key))
+    let initialRaw = rawOf(key)
+    let initial = parseMemory(initialRaw)
+    const seen0 = new Set([...(state.groups[key]?.seen || []), ...initial.processed])
     const forgotten = applyForgetting(initial, Date.now(), rng)
     if (forgotten.forgotten.length) {
       initial = forgotten.doc
-      commit(key, rawOf(key), renderMemory(initial))
+      const nextRaw = renderMemory(initial)
+      commit(key, initialRaw, nextRaw)
+      initialRaw = nextRaw
       result.forgotten = (result.forgotten || 0) + forgotten.forgotten.length
       log.info?.(`[群记忆] 淡忘 ${forgotten.forgotten.length} 条旧记忆（${key}）`)
     }
-    const seen0 = new Set([...(state.groups[key]?.seen || []), ...initial.processed])
     const pending = interactions.filter((r) => Number(r.ts) >= state.baselineAt && !seen0.has(sourceId(r)))
     if (!pending.length) {
       const next = applyOperations(initial, [], new Set(), Date.now(), recentDays())
-      if (next.entries.length !== initial.entries.length) commit(key, rawOf(key), renderMemory(next))
+      if (next.entries.length !== initial.entries.length) commit(key, initialRaw, renderMemory(next))
       result.skipped.push(key)
       return
     }
@@ -365,6 +424,7 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
     let changed = false
     for (let i = 0; i < chunks.length && !stopped; i++) {
       // 每块都基于最新的文件与进度（上一块已提交），块之间自然衔接。
+      const directory = memoryLocation()
       const original = rawOf(key), doc = parseMemory(original)
       const seen = new Set([...(state.groups[key]?.seen || []), ...doc.processed])
       const rows = chunks[i].filter((r) => !seen.has(sourceId(r)))
@@ -394,11 +454,15 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
         '【已有记忆】', original.replace(META, ''), '【可维护条目】', JSON.stringify(doc.entries), '【本会话互动来源】', transcript,
       ].join('\n')
       const runTask = async (batch, overflow) => {
-        active = { key, batchId: batch, original, doc, rows, sources: new Set(rows.map(sourceId)), submitted: false, overflow: 0 }
+        active = { key, directory, batchId: batch, original, doc, rows, sources: new Set(rows.map(sourceId)), submitted: false, overflow: 0 }
         result.calls++
-        await bot.dsh.runIsolatedTask({ name: `记忆积累(${key})`, prompt: buildPrompt(batch, overflow), cwd: dataDirOf(), timeoutMs: 15 * 60000, modelSelection: memoryModelSelection(cfg) })
-        if (!active.submitted && !active.overflow) throw new Error('Model did not submit structured operations; pending retry')
-        return { submitted: active.submitted, overflow: active.overflow, changed: active.changed }
+        try {
+          await bot.dsh.runIsolatedTask({ name: `记忆积累(${key})`, prompt: buildPrompt(batch, overflow), cwd: dataDirOf(), timeoutMs: 15 * 60000, modelSelection: memoryModelSelection(cfg) })
+          if (!active.submitted && !active.overflow) throw new Error('Model did not submit structured operations; pending retry')
+          return { submitted: active.submitted, overflow: active.overflow, changed: active.changed }
+        } finally {
+          active = null
+        }
       }
       let done = await runTask(randomUUID(), 0)
       if (!done.submitted && done.overflow) done = await runTask(randomUUID(), done.overflow)
@@ -415,7 +479,19 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
   async function round(kind) {
     if (stateError) throw new Error(stateError)
     const result = { ok: true, trigger: kind, groups: 0, updated: [], skipped: [], failed: [], pending: [], calls: 0, sampledOut: 0, deferred: 0, forgotten: 0 }
-    const all = [...archives()]
+    const blocked = new Set()
+    for (const [key, group] of Object.entries(state.groups)) {
+      const receipt = group?.pendingCommit
+      if (!receipt || mutedOf?.(key)) continue
+      try {
+        if (recoverPending(key, receipt) !== 'conflict') continue
+        result.pending.push({ gid: key, reason: '无法确认上次记忆提交，请核对正文和历史版本', rows: receipt.sourceIds?.length || 0 })
+      } catch (e) {
+        result.failed.push({ gid: key, detail: String(e.message || e) })
+      }
+      blocked.add(key)
+    }
+    const all = [...archives()].filter(([key]) => !blocked.has(key))
     const cursorIndex = all.findIndex(([key]) => key === state.cursor)
     const rotated = cursorIndex < 0 ? all : all.slice(cursorIndex + 1).concat(all.slice(0, cursorIndex + 1))
     const cap = Math.max(1, Number(cfg.accumulateMaxGroupsPerRound) || 12)

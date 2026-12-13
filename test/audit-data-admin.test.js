@@ -163,9 +163,9 @@ test('schema（新手引导）：protocol enum / 模型 suggestions / info 控�
   assert.equal('value' in info, false)
   assert.equal(readValue(h.kernel, info.key, h.raw), undefined)
   assert.throws(() => writeValue(h.kernel, info.key, 'x', JSON.parse(JSON.stringify(h.raw))), /说明块|不能写/)
-  // suggestions 目前只加在模型输入框上
+  // suggestions 用于模型名与生图默认画质输入框
   const withSuggestions = schema.controls.filter((c) => Array.isArray(c.suggestions))
-  assert.deepEqual(withSuggestions.map((c) => c.key), ['credentials.gptImage.model'])
+  assert.deepEqual(withSuggestions.map((c) => c.key).sort(), ['credentials.gptImage.model', 'imagegen.defaultQuality'].sort())
 })
 
 test('status（新手引导）：meta / onboarding 5 项 / onebot / imagegen（绝不回显 key）', async (t) => {
@@ -905,6 +905,9 @@ test('群记忆控制台保存：按可见正文归一化，缺的节自动补�
   const saved = fs.readFileSync(file, 'utf8')
   assert.ok(saved.includes('## 稳定记忆') && saved.includes('## 近期记忆') && saved.includes('## 约定与承诺'))
   assert.ok(saved.includes('qq-memory-v1'), '保存后应重建页脚')
+  fs.writeFileSync(file, saved.replace('qq-memory-v1:{', 'qq-memory-v1:{"lastBatchId":"synthetic-batch",'))
+  const visible = await endpoints.handle('memory', { op: 'read', group_id: GROUP_ID })
+  assert.doesNotMatch(visible.content, /lastBatchId|synthetic-batch/)
 
   // 只给一节（模拟控制台读回来的可读正文）：自动补齐缺节，不报错、不留旧小节名
   const partial = await endpoints.handle('memory', { op: 'save', group_id: GROUP_ID, content: '# 对话记忆\n## 稳定记忆\n- [2] 一条\n' })
@@ -912,6 +915,7 @@ test('群记忆控制台保存：按可见正文归一化，缺的节自动补�
   const after = fs.readFileSync(file, 'utf8')
   assert.ok(after.includes('## 近期记忆') && after.includes('## 约定与承诺'))
   assert.doesNotMatch(after, /唤醒与对话风格|群里的人|对方与提到的人/)
+  assert.match(after, /"lastBatchId":"synthetic-batch"/, '控制台保存保留已提交的批次号')
   assert.match(after, /\[2\] 一条/)
 
   // 控制台读取：只返回可读正文，不把页脚元数据甩给用户

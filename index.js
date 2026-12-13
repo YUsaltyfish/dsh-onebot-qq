@@ -23,6 +23,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 
@@ -59,6 +60,25 @@ try { PACKAGE_VERSION = String(require('./package.json')?.version || '') } catch
 function isSessionGone(e) {
   const text = [e?.code, e?.message, e?.details?.reason].filter(Boolean).join(' ')
   return /session\/not-found|session[^\n]{0,20}not[-\s]?found|未知会话|会话不存在/i.test(text)
+}
+
+/**
+ * 工具结果的模型投影：普通值是 JSON 文本；结果里带 `image`（附件引用）时，再附上图片本身。
+ * 插件按需返回 `image`（目前是 avatar 取头像），模型就能直接看到图，而不是只拿到路径。
+ */
+function toolResultContent(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
+  }
+  const image = value.image
+  if (!image || typeof image !== 'object' || typeof image.attachmentId !== 'string') {
+    return [{ type: 'text', text: JSON.stringify(value) }]
+  }
+  const { image: _image, ...rest } = value
+  return [
+    { type: 'text', text: `${JSON.stringify(rest)}\n[已附图：${image.name || 'image'} ${image.width || '?'}x${image.height || '?'}]` },
+    { type: 'image', attachment: image },
+  ]
 }
 
 /** 入站长图上限（超过的单边缩到 8000px，防附件限额）；群上文图另走小图档。 */
@@ -380,6 +400,7 @@ export async function apply(ctx, bundleConfig = {}) {
     ...avatarConfigOf(imagegenCfg),
   })
   const state = new ChatState({ log })
+  const inboundEvent = new AsyncLocalStorage()
   const pipeline = new Pipeline({ log })
   // pacing.apply() 可立即播种并保存基线；闭包不能引用稍后才初始化的 kernel/dsh。
   const timingStateFile = path.join(dataDir, 'state', 'proactive.json')
@@ -507,8 +528,10 @@ export async function apply(ctx, bundleConfig = {}) {
   const deliver = createDeliver({
     onebot, log, adminQq: kernel.adminQq,
     beforeSend: (rec) => {
-      const turnCtx = rec.turnCtx ?? turnStore.getStore() ?? kernel.activeTurns.get(rec.target) ?? null
-      if (quietBlocksTurn(turnCtx)) throw new Error('主动消息处于免打扰时段')
+      if (disposed) throw new Error('QQ 内核已卸载')
+      const turnCtx = rec.turnCtx ?? turnStore.getStore()
+      if (turnCtx?.resetSignal?.aborted || inboundEvent.getStore()?._scratch?.resetSignal?.aborted) throw new Error('QQ 会话已重置')
+      if (quietBlocksTurn(turnCtx ?? kernel.activeTurns.get(rec.target))) throw new Error('主动消息处于免打扰时段')
     },
     longForward: {
       threshold: runtime.outbound?.longForwardThreshold ?? 400,
@@ -531,7 +554,7 @@ export async function apply(ctx, bundleConfig = {}) {
       // 主动接话的统计只认"这一轮真的发了"（普通回话不参合）
       if (rec.turnCtx?.wakeKind === 'proactive') pacing.markProactiveSent(rec.target, rec.turnCtx)
       // 连续对话：普通回话真的发出去了，才从这一刻开始算"隔多久再检查"
-      pacing.noteReplySent(rec.target, rec.turnCtx)
+      if (!rec.turnCtx?.resetSignal?.aborted) pacing.noteReplySent(rec.target, rec.turnCtx)
       archive(rec.target, {
         dir: 'out', ts: Date.now(), messageId: rec.messageId ?? null, text: rec.text, mode: rec.mode,
         replyTo: rec.replyTo ?? null,
@@ -792,6 +815,8 @@ export async function apply(ctx, bundleConfig = {}) {
       }
     },
     get dsh() { return dsh },
+    resetLine: (ev) => kernel.resetLine(ev.chatKey, ev),
+    clearAllLines: (ev) => kernel.clearAllLines(ev),
     /** 跨插件共享能力槽（只读视图）：插件把自己的能力挂上来供内核/控制台调用（如 memoryAccumulate）。 */
     get shared() { return kernel.shared },
     /** 回复节奏能力（合批窗口 / 主动接话调度 + 状态）：插件可读 `config`、`stats()` 做控制台/自检 */
@@ -810,11 +835,11 @@ export async function apply(ctx, bundleConfig = {}) {
     currentTurn: (target) => resolveCurrentTurn(target),
     /** 命令按当前事件准备参考图，不借其他聊天回合的图片或群上文。 */
     async prepareEventImages(ev) {
-      if (disposed) throw new Error('参考图片处理已中止')
+      if (disposed || ev._scratch.resetSignal?.aborted) throw new Error('参考图片处理已中止')
       await attachQuotedMessage(ev, { required: true })
-      if (disposed) throw new Error('参考图片处理已中止')
+      if (disposed || ev._scratch.resetSignal?.aborted) throw new Error('参考图片处理已中止')
       await loadEventImages(ev, { required: true })
-      if (disposed) throw new Error('参考图片处理已中止')
+      if (disposed || ev._scratch.resetSignal?.aborted) throw new Error('参考图片处理已中止')
       return (ev.imagePaths || []).filter(Boolean).map((file) => fs.realpathSync(file))
     },
   }
@@ -967,6 +992,13 @@ export async function apply(ctx, bundleConfig = {}) {
       await deliver(ev.chatKey, permission === 'master' ? '🙅 这个命令只有主人能用' : '🙅 这个命令的权限配置无效，暂不可用')
       return true
     }
+    if (def.background === true) {
+      ev.stopped = true
+      ev._scratch.commandJob = Promise.resolve(def.handler(ev, match.args)).catch((e) => {
+        log.error(`命令 /${match.name} 处理失败: ${e.stack || e.message}`)
+      })
+      return true
+    }
     await def.handler(ev, match.args)
     return true
   }
@@ -980,28 +1012,36 @@ export async function apply(ctx, bundleConfig = {}) {
     await dispatchCommand(ev, match)
   }, { order: 100, pluginId: 'kernel:commands' })
 
-  /**
-   * 拉群上文写进 `ev.historyBlock`；开启「上文图片入站」时顺带收集窗口里的图片
-   * （写进 `ev._scratch.contextImages`，由 runTurn 的 loadEventImages 统一下载缩放）。
-   * 图片数量在驱动层已按「入站条数上限」同步封顶，这里不再另设上限。
-   */
   async function attachGroupContext(ev, ctxCount) {
-    const wantImages = runtime.outbound?.groupContextImages === true
-    if (wantImages && typeof dsh.fetchGroupContextDetailed === 'function') {
-      const detail = await dsh.fetchGroupContextDetailed(ev, ctxCount)
-      if (detail?.block) ev.historyBlock = String(detail.block).replace(/^\n+/, '')
-      if (Array.isArray(detail?.images) && detail.images.length) ev._scratch.contextImages = detail.images
-      return
-    }
-    const block = await dsh.fetchGroupContext(ev, ctxCount)
-    if (block) ev.historyBlock = String(block).replace(/^\n+/, '')
+    const detail = await dsh.fetchGroupContextDetailed(ev, ctxCount)
+    if (ev._scratch.resetSignal?.aborted) return
+    applyGroupContext(ev, detail)
+    if (detail.forMergedIds) ev._scratch.groupContextView = { select: detail.forMergedIds, block: ev.historyBlock }
+  }
+
+  function applyGroupContext(ev, { block, images, cursor }) {
+    ev.historyBlock = block.replace(/^\n+/, '')
+    if (runtime.outbound?.groupContextImages === true && images.length) ev._scratch.contextImages = images
+    else delete ev._scratch.contextImages
+    ev._scratch.contextCursor = cursor
+  }
+
+  function readQuotedMessage(ev) {
+    const id = ev.replyToId
+    const cached = ev._scratch.quotedMessage
+    if (cached && cached.id === id) return cached.task
+    const task = Promise.resolve().then(() => onebot.msgById(id))
+    // 唤醒或门禁可能让这条事件不再需要引用，提早发出的查询也要回收异常。
+    task.catch(() => {})
+    ev._scratch.quotedMessage = { id, task }
+    return task
   }
 
   /** 聊天与命令共用引用反查；命令取不到引用时不静默重画。 */
   async function attachQuotedMessage(ev, { required = false } = {}) {
     if (!ev.replyToId || ev._scratch.quoteText) return
     try {
-      const qMsg = await onebot.msgById(ev.replyToId)
+      const qMsg = await readQuotedMessage(ev)
       if (!qMsg) throw new Error('被引用的消息读取失败，请重新发送图片后再试')
       const parsed = extractText(qMsg.message ?? qMsg.raw_message ?? '', onebot.selfId)
       const qSender = senderNameOf(qMsg.sender, qMsg.sender?.user_id ?? qMsg.user_id)
@@ -1018,14 +1058,15 @@ export async function apply(ctx, bundleConfig = {}) {
   pipeline.use('before-turn', async (ev) => {
     if (ev.stopped || !ev.wake) return
     // 0. 私聊语音 → 转文字：请求先发出去，和下面的引用/转发反查并行，末尾再取结果
-    const voiceJob = transcribePrivateVoice(ev)
+    const voiceJob = ev._scratch.voiceJob ?? transcribePrivateVoice(ev)
     // 1. 增量群上文（/history 命令已经填过 historyBlock 时不再覆盖）
     const ctxCount = Number(runtime.outbound?.groupContextCount ?? runtime.groupContextCount ?? 5)
-    if (ev.isGroup && !ev.historyBlock && ctxCount > 0 && typeof dsh.fetchGroupContext === 'function') {
+    if (ev.isGroup && !ev.historyBlock && ctxCount > 0) {
       try {
         await attachGroupContext(ev, ctxCount)
       } catch (e) { log.warn(`拉取群上文失败: ${e.message}`) }
     }
+    if (disposed || ev._scratch.resetSignal?.aborted) return
     // 2. 引用消息正文与被引图反查（供 buildPromptText 的 quoteText 与识图使用）
     await attachQuotedMessage(ev)
     // 2.5 合并转发：正文要在这一步再取一次（get_forward_msg）。
@@ -1039,7 +1080,7 @@ export async function apply(ctx, bundleConfig = {}) {
     let fwdItems = Array.isArray(ev._scratch?.forwards) ? ev._scratch.forwards : []
     if (ev.wake && !fwdItems.length && ev.replyToId) {
       try {
-        const qMsg = await onebot.msgById(ev.replyToId)
+        const qMsg = await readQuotedMessage(ev)
         const qParsed = qMsg ? extractText(qMsg.message ?? qMsg.raw_message ?? '', onebot.selfId) : null
         if (qParsed?.forwards?.length) fwdItems = qParsed.forwards
       } catch (e) {
@@ -1082,7 +1123,8 @@ export async function apply(ctx, bundleConfig = {}) {
     if (ev.isGroup || !ev.records?.length) return ''
     if (runtime.outbound?.voiceToText === false) return ''
     if (typeof onebot.pttText !== 'function') return ''
-    return (await onebot.pttText(ev.messageId)) || ''
+    try { return (await onebot.pttText(ev.messageId)) || '' }
+    catch (e) { log.debug(`语音转写失败: ${e.message}`); return '' }
   }
 
   /** 把正文里的第一个 `[语音]` 换成带转写文字的占位；没有占位就补在末尾。 */
@@ -1212,6 +1254,42 @@ export async function apply(ctx, bundleConfig = {}) {
   // 这样后台会话能结构化提交数据，但调不到 send_message / 生图 / bash 等（防误发、防乱动系统）。
   const MAINT_ALLOWED_TOOLS = new Set(['memory_append'])
   const prefix = String(runtime.toolPrefix || 'mcp__qq__')
+
+  /**
+   * 本地图片 → DSH 附件引用（工具结果附图用，模型能直接看到）。
+   * 附件服务不可用、读不出或存不进 → null：调用方退回只给路径，绝不因此让工具报错。
+   */
+  async function attachImageFile(file) {
+    const target = String(file || '').trim()
+    if (!target) return null
+    let attachments = null
+    try { attachments = ctx.get('attachments') } catch { attachments = null }
+    if (!attachments || typeof attachments.saveImage !== 'function') return null
+    const data = fs.readFileSync(target)
+    return await attachments.saveImage({ data, mediaType: detectImageMediaType(data), name: path.basename(target) })
+  }
+
+  /**
+   * 工具返回 `imageFile`（本地图片路径）时：存成附件，把 `image` 引用随结果一起交给模型。
+   * 失败只记一行 warn 并去掉该字段，其余结果原样返回（附图是增强，不是工具成功的前提）。
+   */
+  async function withToolImage(toolName, result) {
+    if (result === null || typeof result !== 'object' || Array.isArray(result)) return result
+    if (typeof result.imageFile !== 'string') return result
+    const { imageFile, ...rest } = result
+    try {
+      const image = await attachImageFile(imageFile)
+      if (image) {
+        log.info(`[工具] ${toolName} 结果附图 (${image.bytes}B, ${image.width || '?'}x${image.height || '?'})`)
+        return { ...rest, image }
+      }
+      log.warn(`[工具] ${toolName} 结果附图跳过（附件服务不可用），只返回路径`)
+    } catch (e) {
+      log.warn(`[工具] ${toolName} 结果附图失败，只返回路径: ${e.message}`)
+    }
+    return rest
+  }
+
   ctx.inject(['tools'], (child) => {
     const tools = child.tools
     for (const [toolName, def] of kernel.toolDefs) {
@@ -1223,7 +1301,7 @@ export async function apply(ctx, bundleConfig = {}) {
           output: {
             // DSH JSON Schema 子集要求 object 根必须显式声明 additionalProperties: true/false
             schema: { type: 'object', additionalProperties: true },
-            render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
+            render: (_args, value) => toolResultContent(value),
           },
           async execute(args, exec) {
             if (disposed) throw new Error('QQ 插件已卸载，不能执行工具')
@@ -1254,7 +1332,7 @@ export async function apply(ctx, bundleConfig = {}) {
             // 没有 target 的工具也必须按当前映射线校验 ALS，不能继承另一条线的旧上下文。
             const turnTarget = !isMaint ? mappedChatKey : callArgs?.target
             const turnCtx = resolveToolTurn(exec, turnTarget)
-            return turnStore.run(turnCtx, () => def.execute(callArgs, exec))
+            return withToolImage(toolName, await turnStore.run(turnCtx, () => def.execute(callArgs, exec)))
           },
         }))
       } catch (e) {
@@ -1332,7 +1410,7 @@ export async function apply(ctx, bundleConfig = {}) {
     // 系统 runtime-context / 用户提问回复等非 user 来源不覆盖已绑定输入。
     if (message?.source?.kind !== 'user') return
     const turnCtx = requestId ? kernel.pendingTurns.get(key)?.find((t) => t.requestId === requestId) : null
-    if (!turnCtx) {
+    if (!turnCtx || turnCtx.resetSignal?.aborted) {
       // GUI 的真实 user/message 不得继承本轮此前输入的 QQ 引用上下文。
       clearRunningTurn(key)
       return
@@ -1382,9 +1460,12 @@ export async function apply(ctx, bundleConfig = {}) {
   }
 
   // ── 入站：一条消息走完全部阶段，末端交给 agent ───────────────
+  // 准入不挂 ALS。DSH 的长生命周期 agent 循环不应继承某一条 QQ 消息的上下文。
   const runTurn = async (ev) => {
-    if (disposed || !ev.wake) return
-    if (isAutonomousKind(ev.wake.kind) && pacing.isQuietTime()) return
+    const signal = ev._scratch.resetSignal
+    const isCurrent = () => !disposed && !signal?.aborted
+    if (!isCurrent() || ev.stopped || !ev.wake) return
+    if (isAutonomousKind(ev.wake.kind) && (pacing.isQuietTime() || (ev.isGroup && !groupCandidateAllowed(ev)))) return
     if (ev._scratch?.privateProactive && !privateCandidateCurrent(ev)) return
     // 第二道防线：chatKey 必须是 group:<数字> / private:<数字>。异常事件（如无身份的 notice）
     // 曾造出 `private:undefined` 会话；到这里一律丢弃并留一行错误日志，绝不建会话。
@@ -1394,8 +1475,9 @@ export async function apply(ctx, bundleConfig = {}) {
         + `${notice ? ` notice=${notice.type}/${notice.subType}` : ''}（不建会话、不进模型）`)
       return
     }
-    // Pipeline.run 已经创建了 ev.turnCtx 并放入 turnStore
-    const turnCtx = ev.turnCtx
+    const turnCtx = ev.turnCtx = createTurnContext(ev)
+    turnCtx.resetSignal = signal
+    turnCtx._forceReplyTo = ev._scratch.forceReplyTo
     // 连续对话的起点：只有"真人唤醒"才会登记链（pacing 内部还会再按 wake.kind 过滤一次）
     pacing.noteWake(ev)
     turnCtx.quoteAfterMsgs = Number(runtime.outbound?.quoteAfterMsgs ?? 3)
@@ -1404,7 +1486,7 @@ export async function apply(ctx, bundleConfig = {}) {
     let sessionId = ''
     try {
       await loadEventImages(ev)
-      if (disposed) return
+      if (!isCurrent()) return
       // 当前回合图像只信 loadEventImages 已落盘的 incoming 快照；不把整个系统临时目录放进生图白名单。
       turnCtx.imagePaths = [...new Set((ev.imagePaths || []).filter((file) => typeof file === 'string' && file.trim())
         .map((file) => { try { return fs.realpathSync(file) } catch { return '' } }).filter(Boolean))]
@@ -1416,23 +1498,23 @@ export async function apply(ctx, bundleConfig = {}) {
         proactiveMaxChars: pacing.config.reply.maxChars,
       })
       const submit = async (sid) => {
-        if (disposed) return
+        if (!isCurrent()) return
         if (ev._scratch?.privateProactive && !await checkPrivateProactive(ev)) return false
         if (ev.isGroup && isAutonomousKind(ev.wake.kind) && !await checkGroupProactive(ev)) return false
-        if (quietBlocksTurn(turnCtx)) return false
+        if (!isCurrent() || quietBlocksTurn(turnCtx)) return false
         turnCtx.sessionId = sid
         turnCtx.requestId = randomUUID()
         turnCtx.promptText = makePrompt(sid)
         bindTurnHooks(sid)
         pushPendingTurn(sid, turnCtx)
-        await dsh.prompt(sid, turnCtx.promptText, ev.imageParts, turnCtx.requestId)
+        await dsh.prompt(sid, turnCtx.promptText, ev.imageParts, turnCtx.requestId, signal)
         return true
       }
       try {
         if (!await submit(sessionId)) return
       } catch (e) {
         // 会话被彻底清理（删了会话目录）→ 映射已失效：删映射、建新会话、重试一次
-        if (disposed) return
+        if (!isCurrent()) return
         if (!isSessionGone(e) || typeof dsh.forgetSession !== 'function') throw e
         log.warn(`会话 ${sessionId} 已不存在（可能被彻底清理），删映射重建后重试 (${ev.chatKey})`)
         removePendingTurn(sessionId, turnCtx)
@@ -1440,7 +1522,17 @@ export async function apply(ctx, bundleConfig = {}) {
         sessionId = await dsh.ensureSession(ev.chatKey, ev.sender?.name || '')
         if (!await submit(sessionId)) return
       }
-      if (disposed) return
+      if (!isCurrent()) {
+        if (signal?.aborted) await dsh.cancel(sessionId)
+        return
+      }
+      const cursor = ev._scratch.contextCursor
+      if (cursor) {
+        const st = state.get(ev.chatKey)
+        st.lastContextId = cursor.id
+        st.lastContextTime = cursor.time
+        st.lastContextTimeIds = cursor.timeIds
+      }
       greetedSessions.add(sessionId)
       dsh.syncSessionTitles?.().catch(() => {})
       log.debug(`turn 已提交 ${ev.chatKey} → ${sessionId}`)
@@ -1449,14 +1541,54 @@ export async function apply(ctx, bundleConfig = {}) {
       if (!turnCtx._turnStarted) {
         removePendingTurn(sessionId, turnCtx)
       }
+      if (!isCurrent()) return
       log.error(`提交 agent 失败 (${ev.chatKey}): ${e.message}`)
       // 兜底也必须走 deliver（强制脱敏 + 留档）—— 根治旧实现错误裸发漏脱敏的 bug！
       // 主动接话轮是"自己找话"，出错时**静默**（群里没人在等它，别突然冒一句「出错了」）。
       if (ev._scratch?.silentFailure) log.warn(`[主动接话] 本轮失败（已静默）: ${e.message}`)
-      else if (!disposed) await deliver(ev.chatKey, '⚠️ 暂时无法处理这条消息，请稍后再试。', { turnCtx }).catch(() => {})
+      else await deliver(ev.chatKey, '⚠️ 暂时无法处理这条消息，请稍后再试。', { turnCtx }).catch(() => {})
     }
     // ⚠️ 不能在 finally 里 pop 锚/清上下文：prompt admission 时模型还没跑，
     //    真正的清理在 turn/end 回调（clearRunningTurn）。
+  }
+
+  const beforeTurn = (ev) => inboundEvent.run(ev, () => pipeline.runStage('before-turn', ev))
+
+  // 封批时同步排准入队。逐条准备原消息，合并后的正文和图片再一起交给 DSH。
+  function prepareBatch(events, merge) {
+    const { chatKey, _scratch: { resetSignal } } = events[0]
+    const st = state.get(chatKey)
+    const hasWake = events.some((ev) => ev.wake)
+    if (hasWake) st.pendingAdmissions += 1
+    const unabsorbed = []
+    const task = state.serialize(chatKey, async () => {
+      const ready = []
+      for (const ev of events) {
+        if (disposed || ev._scratch.resetSignal.aborted) return
+        if (!ev._scratch.beforeTurnDone) await beforeTurn(ev)
+        if (disposed || ev._scratch.resetSignal.aborted) return
+        if (!ev.stopped) ready.push(ev)
+      }
+      const firstWake = ready.findIndex((ev) => ev.wake)
+      unabsorbed.push(...(firstWake < 0 ? ready : ready.slice(0, firstWake)))
+      if (firstWake < 0) return
+      const sources = ready.slice(firstWake)
+      const ev = merge(sources)
+      const view = ev._scratch.groupContextView
+      if (view && sources.length !== events.length && ev.historyBlock === view.block) {
+        applyGroupContext(ev, view.select(ev._scratch.mergedIds))
+      }
+      delete ev._scratch.groupContextView
+      await runTurn(ev)
+    })
+    return task.finally(() => {
+      if (hasWake && !resetSignal.aborted) st.pendingAdmissions -= 1
+    }).then(() => {
+      if (disposed) return
+      for (const ev of unabsorbed) {
+        if (!ev._scratch.resetSignal.aborted) pacing.consider(ev)
+      }
+    })
   }
 
   // ── 主动接话：没入站也能起一轮候选（走正规管线语义，出站不 @ 不引用由 decorate 钩子硬挡） ──
@@ -1476,6 +1608,7 @@ export async function apply(ctx, bundleConfig = {}) {
     })
     ev.wake = { kind: isContinuation ? 'continuation' : 'proactive', reason }
     ev._scratch.silentFailure = true
+    ev._scratch.resetSignal = state.get(chatKey).resetController.signal
     if (!isGroup) {
       ev._scratch.privateProactive = true
       // 真人消息改变语境后放弃旧候选；由其正常入站回合回复，不抢在旁边再主动一句。
@@ -1484,20 +1617,21 @@ export async function apply(ctx, bundleConfig = {}) {
     const checkCandidate = isGroup ? checkGroupProactive : checkPrivateProactive
     if (!await checkCandidate(ev)) return
     ev._scratch.proactiveContext = { humanMsgs, silenceMs, unanswered }
-    await pipeline.runStage('before-turn', ev)
-    if (ev.stopped || pacing.isQuietTime()) return
-    if (isGroup ? !groupCandidateAllowed(ev) : !privateCandidateCurrent(ev)) return
-    ev.turnCtx = createTurnContext(ev)
-    // 续聊可选「引用最后一条人类消息」：把目标 message_id 带进本轮，出站钩子①会用它（其它轮一律清掉）
-    if (isContinuation && quoteTo) ev.turnCtx._forceReplyTo = Number(quoteTo) || null
-    // activeTurns 只在真实 turn/start 绑定；准入失败/卸载不留下假活跃轮。
+    // 私聊候选准备期间仍允许真人进站，候选失效时由真人的回合接管。
+    if (!isGroup) {
+      await beforeTurn(ev)
+      if (!privateCandidateCurrent(ev)) return
+      ev._scratch.beforeTurnDone = true
+    }
+    if (disposed || ev.stopped || ev._scratch.resetSignal.aborted || pacing.isQuietTime() || pacing.busy(chatKey)) return
+    if (isContinuation && quoteTo) ev._scratch.forceReplyTo = Number(quoteTo) || null
     log.info(`[${isContinuation ? '连续对话' : '主动接话'}] ${chatKey} 候选入站（${isContinuation ? '续聊检查' : reason === 'silence' ? '冷场找话' : '话题合适'}）→ 交模型判断接不接`)
-    // 同样不包 ALS：这轮提交的 prompt 会起 DSH agent 循环，粘住 store 会污染后续排队轮。
-    return state.serialize(ev.chatKey, () => runTurn(ev))
+    return prepareBatch([ev], () => ev)
   }
   pacing.start({
     onProactiveTurn: runProactiveTurn,
-    isBusy: (chatKey) => kernel.activeTurns.has(String(chatKey)) || hasPendingTurn(String(chatKey)),
+    isBusy: (chatKey) => state.get(chatKey).pendingAdmissions > 0
+      || kernel.activeTurns.has(String(chatKey)) || hasPendingTurn(String(chatKey)),
   })
 
   // 冷场判据的"起点"：开机时把每个允许主动接话的群的**最后一条消息时间**播种进 ChatState。
@@ -1553,19 +1687,46 @@ export async function apply(ctx, bundleConfig = {}) {
       }
     }
 
+    const st = state.get(ev.chatKey)
+    const ingressSignal = st.ingressController.signal
+    ev._scratch.resetSignal = ingressSignal
+    let admission
     try {
-      // 等待槽：唤醒消息先压 pacing.merge.waitMs 再入站 —— 私聊合批、群聊唤醒各自成轮
-      // （非唤醒消息只并入当前槽，永远不单独成轮；忙线时唤醒直接排队，详见 kernel/pacing.js）
-      await pipeline.run(ev, (wokenEv) => {
-        if (disposed) return
-        return pacing.submit(wokenEv, (e) => state.serialize(e.chatKey, () => runTurn(e)))
+      // 两段都在首次 await 前占位。硬门禁按收包顺序放行，独立的引用查询可以重叠。
+      const gate = state.serializeGate(ev.chatKey, async () => {
+        if (disposed || ingressSignal.aborted) return
+        await inboundEvent.run(ev, () => pipeline.runStage('pre-gate', ev))
+        if (disposed || ev.stopped || ingressSignal.aborted || ev.replyToId == null) return
+        // 已明确唤醒的命令按需反查。例如 /draw 忙碌时会先拒绝，再决定是否取参考图。
+        if ((!ev.isGroup || ev.mentionedSelf) && findCommand(ev.text)) return
+        readQuotedMessage(ev)
       })
-      if (disposed) return
-      // 非唤醒消息：先看能不能并入已打开的等待槽；没槽才交给主动接话
-      if (!ev.wake && !ev.stopped) {
-        const absorbed = !isNoticeEvent && pacing.collect(ev)
-        if (!absorbed) pacing.consider(ev)
-      }
+      const ingress = state.serializeIngress(ev.chatKey, async () => {
+        await gate
+        if (disposed || ingressSignal.aborted) return
+        ev._scratch.resetSignal = st.resetController.signal
+        await inboundEvent.run(ev, () => pipeline.runToWake(ev, { gateChecked: true }))
+        if (disposed || ev.stopped || ev._scratch.resetSignal.aborted) return
+        if (ev.wake) {
+          if (!ev.isGroup && ev.records?.length) ev._scratch.voiceJob = transcribePrivateVoice(ev)
+          admission = pacing.submit(ev, runTurn, prepareBatch)
+          const { callAck, resetSignal } = ev._scratch
+          if (callAck) {
+            delete ev._scratch.callAck
+            // 等待槽或准入已登记。应答沿用当前事件的重置守卫，独立走出站。
+            void inboundEvent.run(ev, callAck).catch((e) => {
+              if (!disposed && !resetSignal.aborted) log.warn(`呼叫应答发送失败 (${ev.chatKey}): ${e.message}`)
+            })
+          }
+        } else if (isNoticeEvent || !pacing.collect(ev)) {
+          // 非唤醒消息的钩子也按封批顺序跑，收包回调不等前轮准入。
+          void prepareBatch([ev], ([source]) => source).catch((e) => {
+            log.error(`入站准备异常 (${ev.chatKey}): ${e.stack || e.message}`)
+          })
+        }
+      })
+      await ingress
+      await (ev._scratch.commandJob ?? admission)
     } catch (e) {
       log.error(`入站处理异常 (${ev.chatKey}): ${e.stack || e.message}`)
     } finally {
@@ -1721,15 +1882,49 @@ export async function apply(ctx, bundleConfig = {}) {
   })
 
   // ── 控制台 action 端点会用的辅助能力 ─────────────────────────
-  kernel.clearAllLines = async () => {
-    const keys = [...dsh.sessions.keys()]
-    let archived = 0
-    for (const key of keys) {
-      const sid = dsh.forgetSession(key)
-      if (!sid) continue
-      try { await dsh.archive(sid); archived += 1 } catch (e) { log.warn(`归档会话失败 (${sid}): ${e.message}`) }
+  function detachLine(chatKey, origin) {
+    const ordered = chatKey === origin?.chatKey
+    state.resetLine(chatKey, { keepQueuedIngress: ordered })
+    if (ordered) origin._scratch.resetSignal = state.get(chatKey).resetController.signal
+    pacing.discard(chatKey)
+    const sessionId = dsh.forgetSession(chatKey)
+    if (sessionId) {
+      clearRunningTurn(sessionId)
+      kernel.pendingTurns.delete(sessionId)
+      runningTurnNumbers.delete(sessionId)
+      greetedSessions.delete(sessionId)
     }
-    return { cleared: keys.length, archived }
+    return sessionId
+  }
+  async function archiveResetSession(sessionId) {
+    if (!sessionId) return false
+    await dsh.cancel(sessionId)
+    try {
+      await dsh.archive(sessionId)
+      return true
+    } catch (e) {
+      log.warn(`归档会话失败 (${sessionId}): ${e.message}`)
+      return false
+    }
+  }
+  kernel.resetLine = async (chatKey, origin) => {
+    const sessionId = detachLine(chatKey, origin)
+    return { sessionId, archived: await archiveResetSession(sessionId) }
+  }
+  kernel.clearAllLines = async (origin) => {
+    const keys = new Set([...state.map.keys(), ...dsh.sessions.keys()])
+    const sessionIds = new Set()
+    let cleared = 0
+    for (const key of keys) {
+      const sid = detachLine(key, origin)
+      if (sid) {
+        cleared += 1
+        sessionIds.add(sid)
+      }
+    }
+    let archived = 0
+    for (const sid of sessionIds) if (await archiveResetSession(sid)) archived += 1
+    return { cleared, archived }
   }
   /** 控制台「测试入群欢迎」：把合成通知喂给所有入站订阅者（走真实管线，出站仍走 deliver）。 */
   kernel.simulateNotice = async (rawEvent) => {

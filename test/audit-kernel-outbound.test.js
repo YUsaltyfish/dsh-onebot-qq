@@ -351,17 +351,6 @@ test('ChatState.serialize：同 chatKey 严格串行，不同 chatKey 并行，r
   assert.equal(await state.serialize(`group:${GROUP_ID}`, async () => 'ok'), 'ok', '前一轮 reject 不阻塞下一轮')
 })
 
-test('ChatState：引用锚队列 / countArrival 跳过唤醒自己 / quoteNeed need=0', () => {
-  const state = new ChatState({ log: quietLog(), turnAnchorTtlMs: 5000 })
-  state.markTurnAnchor(`group:${GROUP_ID}`, 10)
-  state.countArrival(`group:${GROUP_ID}`, 10) // 唤醒那条自己，不计
-  state.countArrival(`group:${GROUP_ID}`, 11)
-  const need = state.quoteNeed(`group:${GROUP_ID}`, 1)
-  assert.deepEqual({ allow: need.allow, arrived: need.arrived, triggerId: need.triggerId }, { allow: true, arrived: 1, triggerId: 10 })
-  assert.equal(state.quoteNeed(`group:${GROUP_ID}`, 0).allow, false, 'need=0 永不自动挂')
-  assert.equal(state.quoteNeed(`group:${GROUP_ID}`, 2).allow, false)
-})
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 六、deliver（唯一出站口）
 // ─────────────────────────────────────────────────────────────────────────────

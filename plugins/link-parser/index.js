@@ -146,7 +146,8 @@ function toCq(item) {
 // 侧车下载/合流最慢可到几分钟；插件 schema 没给超时键，按侧车给满
 const PARSE_TIMEOUT_MS = 300000
 const MAX_URLS = 2
-const MAX_ITEMS = 3
+// 每条链接最多取几项媒体（抖音图文常见 9 张）：防刷屏，也给侧车下载/合流留余量
+const MAX_ITEMS = 5
 const CAPTION_MAX_CHARS = 80
 
 export default {

@@ -8,18 +8,18 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { ChatState, Pipeline, currentTurn, turnStore } from '../kernel/state-pipeline.js'
+import { Pipeline, currentTurn, turnStore } from '../kernel/state-pipeline.js'
 import { createTurnContext } from '../contracts.js'
 import { bootKernel, startPrompt, endPrompt, emitRaw, groupAtEvent, waitFor, ADMIN_QQ, GROUP_ID } from './helpers.mjs'
 
 const quiet = { info() {}, debug() {}, warn() {}, error() {} }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-async function boot(t) {
+async function boot(t, { quoteAfterMsgs = 1 } = {}) {
   const h = await bootKernel({
     config: {
       pacing: { merge: { enabled: false } },
-      outbound: { quoteAfterMsgs: 1 },
+      outbound: { quoteAfterMsgs },
       pluginConfig: {
         'link-parser': { enabled: false },
         'persona-voice': { splitReplyEnabled: false, quoteEnforce: false },
@@ -30,20 +30,6 @@ async function boot(t) {
   t.after(() => h.dispose())
   return h
 }
-
-test('ChatState.consumeTurnAnchor：按 turn/end 消费队首，不误删下一轮', () => {
-  const s = new ChatState({ log: quiet })
-  s.markTurnAnchor('group:1', 100)
-  s.markTurnAnchor('group:1', 200)
-  s.countArrival('group:1', 300)
-
-  assert.equal(s.quoteNeed('group:1', 1).triggerId, 100, '队首 = 正在回的那轮')
-  s.consumeTurnAnchor('group:1', 100)
-  assert.equal(s.quoteNeed('group:1', 1).triggerId, 200, '消费后下一轮成为队首')
-  assert.equal(s.quoteNeed('group:1', 1).arrived, 1, '插话计数不串轮')
-  s.consumeTurnAnchor('group:1', 200)
-  assert.equal(s.quoteNeed('group:1', 1).triggerId, null)
-})
 
 test('出站引用跟随真实 user/message：A 生成中 B/C 已提交，A 仍引 A；轮末才换人', async (t) => {
   const h = await boot(t)
@@ -68,7 +54,7 @@ test('出站引用跟随真实 user/message：A 生成中 B/C 已提交，A 仍�
   await send.execute({ target: `group:${GROUP_ID}`, text: 'reply-A' }, { agent: { session: { id: sid } } })
   assert.ok(h.sent.at(-1).wire.includes('[CQ:reply,id=1001]'), `A 回复应引 A：${h.sent.at(-1).wire}`)
 
-  // A 轮结束 → 消费 A 锚；B 开始 → B 回复引 B
+  // A 轮结束解除绑定，B 开始后回复引 B。
   endPrompt(h.ctx, prompts[0])
   startPrompt(h.ctx, prompts[1])
   await send.execute({ target: `group:${GROUP_ID}`, text: 'reply-B' }, { agent: { session: { id: sid } } })
@@ -97,7 +83,7 @@ test('超过五轮排队及长回合：引用只认本轮，不被队列容量�
   }
   await waitFor(() => h.ctx._prompts.length === 7, { label: '七轮准入' })
   const sid = h.ctx._prompts[0].sessionId
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   startPrompt(h.ctx, h.ctx._prompts[0])
   t.mock.timers.tick(6 * 60000)
   await send.execute({ target: `group:${GROUP_ID}`, text: '长回合回复' }, { agent: { session: { id: sid } } })
@@ -110,17 +96,38 @@ test('超过五轮排队及长回合：引用只认本轮，不被队列容量�
   assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=3002\]/)
 })
 
-test('未到 turn/start 就失败：不留下永久锚', async (t) => {
+test('准入失败后清理待启动回合，且不占用本线', async (t) => {
   const h = await boot(t)
-  h.kernel.onebot.msgById = h.kernel.onebot.msgById || (async () => null)
-  // 让 prompt 直接失败（非 session-gone），这一轮不会发生
   h.ctx.setPromptHandler(async () => { throw new Error('boom') })
   await emitRaw(h.kernel, groupAtEvent({ text: '失败', messageId: 2001 }))
   await waitFor(() => h.sent.length >= 1, { label: '错误兜底出站' })
-  const q = h.kernel.state.get(`group:${GROUP_ID}`).turnQueue
-  assert.equal(q.length, 0, '失败的轮次不应留下锚')
-  assert.equal(h.kernel.pendingTurns.size, 0, '失败的轮次不应留在待启动队列')
+  const sid = h.ctx._prompts[0].sessionId
+  assert.equal(h.kernel.pendingTurns.has(sid), false)
+  assert.equal(h.kernel.turnBySession.has(sid), false)
+  assert.equal(h.kernel.activeTurns.has(`group:${GROUP_ID}`), false)
 })
+
+for (const quoteAfterMsgs of [2, 0]) {
+  test(`出站按唤醒后的插话数应用自动引用门槛 ${quoteAfterMsgs}`, async (t) => {
+    const h = await boot(t, { quoteAfterMsgs })
+    const target = `group:${GROUP_ID}`
+    await emitRaw(h.kernel, groupAtEvent({ text: '唤醒', messageId: 2101 }))
+    const req = h.ctx._prompts[0]
+    startPrompt(h.ctx, req)
+    const send = h.ctx._registeredTools.get('mcp__qq__send_message')
+    const exec = { agent: { session: { id: req.sessionId } } }
+
+    await emitRaw(h.kernel, groupAtEvent({ text: '第一次插话', messageId: 2102, at: false }))
+    await send.execute({ target, text: '第一句回复' }, exec)
+    assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
+
+    await emitRaw(h.kernel, groupAtEvent({ text: '第二次插话', messageId: 2103, at: false }))
+    await send.execute({ target, text: '第二句回复' }, exec)
+    if (quoteAfterMsgs === 0) assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
+    else assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=2101\]/)
+    endPrompt(h.ctx, req)
+  })
+}
 
 test('真实输入按 requestId 非 FIFO 选轮：先 C 再 A/B，各自引用不串位', async (t) => {
   const h = await boot(t)
@@ -140,7 +147,7 @@ test('真实输入按 requestId 非 FIFO 选轮：先 C 再 A/B，各自引用�
   assert.equal(h.kernel.pendingTurns.has(sid), false)
 })
 
-test('取消队首 B 后真实 C 输入绑定 C，下一轮 D 不偏移且取消锚被清除', async (t) => {
+test('取消排队中的 B 后，C 和 D 仍按真实输入绑定', async (t) => {
   const h = await boot(t)
   const target = `group:${GROUP_ID}`
   for (const [i, text] of ['A', 'B', 'C', 'D'].entries()) {
@@ -161,7 +168,6 @@ test('取消队首 B 后真实 C 输入绑定 C，下一轮 D 不偏移且取消
   })
   h.ctx.emit('agent/inbox/discarded', { agent: { session: { id: sid } }, message: queuedB })
   assert.equal(h.kernel.turnBySession.get(sid).triggerMsgId, 6001, '取消 B 不影响正在跑的 A')
-  assert.equal(h.kernel.state.get(target).turnQueue.some((anchor) => anchor.triggerId === 6002), false, '取消的 B 锚必须移除')
   assert.equal((h.kernel.pendingTurns.get(sid) || []).some((turn) => turn.triggerMsgId === 6002), false, '取消的 B 不留 pending')
   endPrompt(h.ctx, a)
   startPrompt(h.ctx, c, { turn: 42 })
@@ -175,7 +181,6 @@ test('取消队首 B 后真实 C 输入绑定 C，下一轮 D 不偏移且取消
   assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=6004\]/)
   endPrompt(h.ctx, d)
   assert.equal(h.kernel.pendingTurns.has(sid), false)
-  assert.equal(h.kernel.state.get(target).turnQueue.length, 0)
 })
 
 for (const source of [{ kind: 'user', rpcId: 'GUI-unrelated-request' }, { kind: 'user' }]) {

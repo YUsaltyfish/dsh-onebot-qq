@@ -36,7 +36,7 @@ import { cqImage } from '../../platform/cq-file.js'
 
 // 句池取不到时的兜底话（不带角色口吻，换人设也不会穿帮）
 const FALLBACK_ACK = '在画了，稍等'
-const FALLBACK_BUSY = '画不过来，等会儿再叫'
+const FALLBACK_BUSY = '太频繁啦，等等再叫'
 const FALLBACK_FAIL = '画失败了…等会儿再试'
 const FAIL_DETAIL_LIMIT = 100
 
@@ -516,9 +516,14 @@ export default {
     timeoutMs: { type: 'int', unit: '秒', scale: 1000, default: 240, group: '生图', label: '生图超时', hint: '单次生图最多等多久；超时就放弃并回一句失败说明。' },
     qualitySizeTiers: {
       type: 'bool', default: false, group: '生图', label: '画质档位（quality）',
-      hint: '打开后工具可指定 quality（low / medium / high）；关闭时忽略 quality。\n'
+      hint: '打开后工具可指定 quality（auto / low / medium / high / xhigh / max）；关闭时忽略 quality。\n'
         + '只有明确指定 size、比例或分辨率时才传 size；未指定时不传，由上游决定。文生图和图生图遵循同一规则；图生图未指定时自然沿用参考图比例。\n'
         + '2K 将 1K 宽高各翻倍；4K 按长边 3840 换算（16:9 → 3840x2160），出图更慢。尺寸参数的支持和遵循情况取决于中转站，完成后会回报图片实际像素尺寸。',
+    },
+    defaultQuality: {
+      type: 'str', group: '生图', label: '默认画质（可手填）', default: '',
+      suggestions: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+      hint: '画质档位开启后，模型没有明确指定 quality 时使用这里的值；留空 = 不发送 quality，由上游决定。可从下拉建议选择 auto / low / medium / high / xhigh / max，也可手动填写中转站自定义值。',
     },
     extraBody: {
       type: 'text', group: '生图', label: '额外请求字段（JSON）', default: '',
@@ -765,7 +770,7 @@ export default {
       description:
         '按需生成或修改图片：不传 image = 文生图；传 image = 以参考图改图，多图按数组顺序。传 target 会将结果发到该会话。'
         + '没有明确尺寸或比例时不传 size，由上游决定；明确要求画幅、分辨率或像素尺寸时按要求传 size。手机壁纸按 9:16，桌面壁纸按 16:9。改图未指定尺寸时沿用参考图比例。'
-        + '画质档位开关只控制 quality；上游可能忽略尺寸，结果的 actualSize 是实际像素。'
+        + '画质档位开关只控制 quality；控制台可设置默认 quality，模型明确指定时优先使用模型指定值；上游可能忽略尺寸，结果的 actualSize 是实际像素。'
         + '冷却拦截会返回 suggestedText：发送建议内容并结束本轮。工具错误若注明失败已代答，不补发、不重试。',
       parameters: {
         prompt: { type: 'string', required: true, description: '画面描述。用户已给出明确提示词时保留原文；自行拟写时忠实表达需求。' },
@@ -780,7 +785,7 @@ export default {
         size: { type: 'string', description: '明确要求像素尺寸时传入（如 1024x1024）；不能和 resolution/aspect_ratio 同时传；未明确时不要传' },
         resolution: { type: 'string', enum: ['1k', '2k', '4k'], description: '明确要求 1K/2K/4K 时传 1k / 2k / 4k；未明确时不要传' },
         aspect_ratio: { type: 'string', enum: ['16:9', '9:16', '3:4', '4:3', '1:1', '21:9'], description: '明确指定画幅比例时传对应值；未明确时不要传' },
-        quality: { type: 'string', enum: ['low', 'medium', 'high'], description: '画质档位开关开启且用户明确要求画质时传；未指定时不传' },
+        quality: { type: 'string', enum: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'], description: '画质档位开关开启且用户明确要求画质时传；GPT-Image-2.6 原生支持 auto / low / medium / high / xhigh / max；未指定时使用控制台默认画质或不传' },
       },
 
       async execute(args = {}) {
@@ -851,17 +856,25 @@ export default {
         const sizeRequested = Boolean(args.size || args.resolution || args.aspect_ratio)
         let size
         let quality
+        let explicitQuality = ''
         if (sizeRequested) size = chooseSize(args.size, refs, args.resolution, args.aspect_ratio)
         if (tiers) {
-          if (args.quality) {
-            quality = String(args.quality).trim().toLowerCase()
-            if (!['low', 'medium', 'high'].includes(quality)) throw new Error('quality 只支持 low / medium / high')
+          explicitQuality = String(args.quality ?? '').trim().toLowerCase()
+          const configuredQuality = String(cfg.defaultQuality ?? '').trim()
+          if (explicitQuality) {
+            if (!['auto', 'low', 'medium', 'high', 'xhigh', 'max'].includes(explicitQuality)) throw new Error('quality 只支持 auto / low / medium / high / xhigh / max')
+            quality = explicitQuality
+          } else if (configuredQuality) {
+            // 配置字段故意保留自由文本：不同中转站可能使用自己的质量值。
+            quality = configuredQuality
           }
         }
         // 其它额外字段照旧；明确尺寸由工具计算，未明确尺寸时交给上游默认。
+        const extraFields = extrasNow()
         const extras = {
-          ...extrasNow(),
-          ...(tiers && quality ? { quality } : {}),
+          ...extraFields,
+          // 显式工具参数优先；extraBody 中手写 quality 保留对控制台默认值的覆盖。
+          ...(tiers && quality && (explicitQuality || !Object.prototype.hasOwnProperty.call(extraFields, 'quality')) ? { quality } : {}),
           ...(size ? { size } : {}),
         }
         // 未明确指定改图尺寸时，始终以参考图比例为准；不要让 extraBody.size 意外强制裁切。
@@ -936,6 +949,7 @@ export default {
     bot.registerTool('generate_image', imageTool)
 
     bot.registerCommand('draw', {
+      background: true,
       permission: 'any',
       description: '直接生成图片：群聊同一条消息发送 @机器人 /draw 提示词；私聊可直接使用',
       async handler(ev) {
@@ -985,12 +999,16 @@ export default {
 
     bot.registerTool('avatar', {
       description:
-        '取某个群成员（或自己）的 QQ 头像，存到工作区并返回本地路径。'
-        + '拿到的 path 可以直接当 generate_image 的 image 参数做图生图。'
-        + 'user **优先给 QQ 号**；群会话里也可给群名片/昵称（按当前群成员表反查，昵称会变，号码更稳）。',
+        '取某个群成员（或自己）的 QQ 头像：下载到本地，并把**头像图片本身一起放进工具结果**（你能直接看到，用它判断对方当前的样子）。'
+        + '返回里的 path 可以直接当 generate_image 的 image 参数做图生图。'
+        + 'user **优先给 QQ 号**；群会话里也可给群名片/昵称（按当前群成员表反查，昵称会变，号码更稳）。'
+        + '凡是提到某人头像（长什么样、换没换、用他的头像画）就先取当次头像再看，**不要凭旧聊天印象或昵称猜**；'
+        + '取不到就照实说取不到，别拿旧印象顶替。'
+        + '对方说刚换了头像而你看的还是旧的，传 refresh:true 重新拉一次。',
       parameters: {
         target: { type: 'string', required: true, description: '哪个会话：group:<群号> 或 private:<QQ号>（通常填本轮会话，见开头 [QQ会话 …]）' },
         user: { type: 'string', required: true, description: '看谁：**优先 QQ 号**；群会话里也可给群名片/昵称' },
+        refresh: { type: 'boolean', description: '对方刚换了头像时传 true：跳过本地缓存重新下载（默认 false，用 24 小时内缓存）' },
       },
 
       async execute(args = {}) {
@@ -1001,7 +1019,9 @@ export default {
         if (!raw) throw new Error('user 不能为空（QQ 号，或群会话里的群名片/昵称）')
 
         if (typeof bot.onebot?.fetchAvatar !== 'function') throw new Error('头像服务未就绪')
-        return await bot.onebot.fetchAvatar(target, raw)
+        const avatar = await bot.onebot.fetchAvatar(target, raw, { fresh: args.refresh === true })
+        // 内核把 imageFile 存成 DSH 附件、以 image 引用随结果返回 → 模型直接看到头像本身。
+        return { ...avatar, imageFile: avatar.path }
       },
     })
   },

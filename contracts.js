@@ -150,8 +150,8 @@ export function createTurnContext(ev) {
  * | `bot.on(stage, fn, opts?)` | 挂入站阶段；`fn(ev)`；`opts.order` 覆盖插件 order |
  * | `bot.onOutbound(fn)` | 挂出站 decorate；`fn(out)`；可改 `out.mode / out.replyTo / out.text`；不是送达确认 |
  * | `bot.onAfterSend(fn)` | 成功出站后通知 `fn(rec)`；失败不触发，返回取消订阅函数 |
- * | `bot.registerCommand(name, def)` | `{ permission:'any'\|'master', description, handler(ev, args) }`；内核统一校验权限，未知值拒绝 |
- * | `bot.registerTool(name, toolDef)` | `toolDef` = `{ description, parameters, execute(args) }`（返回普通值即可） |
+ * | `bot.registerCommand(name, def)` | `{ permission:'any'\|'master', description, handler(ev, args) }`；内核统一校验权限，未知值拒绝。终结消息的长任务可用 `background:true`，同步进入处理器后释放同线入站队列 |
+ * | `bot.registerTool(name, toolDef)` | `toolDef` = `{ description, parameters, execute(args) }`（返回普通值即可）；返回值里带 `imageFile`（本地图片路径）时，内核把它存成 DSH 附件、把图片本身附在工具结果里交给模型（附件服务不可用则去掉该字段、只留其余内容） |
  * | `bot.deliver(target, text, opts?)` | **唯一出站口**；`opts={ replyTo, ats, turnCtx }` |
  * | `bot.sendMedia(target, cqBody, caption)` | 发图/媒体（内部走 deliver 的脱敏 + 留档） |
  * | `bot.state` | ChatState 访问器：`{ get(chatKey), turns }` |

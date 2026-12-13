@@ -50,7 +50,7 @@ const LINES_FALLBACK = {
   poke: ['嗯？', '在', '怎么了？', '别戳', '有事说事'],
   callAck: ['在', '嗯？', '怎么了？', '听着呢'],
   imageAck: ['在画了，稍等'],
-  imageBusy: ['画不过来，等会儿再叫'],
+  imageBusy: ['太频繁啦，等等再叫'],
   imageFail: ['画失败了…等会儿再试'],
 }
 /** 内置兜底覆盖的五节；linesSource.effective 也按它们 + 文件里出现的节来报 */

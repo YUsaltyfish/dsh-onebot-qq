@@ -45,6 +45,13 @@ async function fixture(t, { qq = ADMIN_QQ, gate = {}, saved = true, groups = [],
   return { fake, kernel, ctx, stateFile, key, dataDir }
 }
 
+function tickRecovery(h) {
+  const nextAt = Math.min(...Object.values(readJsonFile(h.stateFile)).map((timing) => timing.nextAt).filter((at) => at > 0))
+  const realNow = Date.now
+  Date.now = () => Math.max(realNow(), nextAt)
+  try { h.kernel.pacing.tickNow() } finally { Date.now = realNow }
+}
+
 function started(h) {
   const req = h.ctx._prompts.at(-1)
   const sid = req.sessionId
@@ -56,7 +63,7 @@ test('私聊主动轮真实协议：身份、记忆/表情初始化、不拉群�
   const h = await fixture(t)
   let synthetic
   h.kernel.pipeline.use('before-turn', (ev) => { synthetic = ev }, { order: 999 })
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => h.ctx._prompts.length)
   const text = h.ctx._prompts[0].content[0].text
   assert.match(text, /私聊主动候选/)
@@ -98,7 +105,7 @@ test('私聊非主人目标不借主人身份，pre-gate阻止名单外目标且
   h.kernel.pipeline.use('pre-gate', (ev) => { identity = ev.sender }, { order: 0 })
   h.kernel.pipeline.use('wake', () => { wake++ })
   h.kernel.pipeline.use('passive-tap', () => { passive++ })
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await settle(); await settle()
   assert.equal(h.ctx._prompts.length, 0)
   assert.equal(identity.qq, MEMBER_QQ)
@@ -112,7 +119,7 @@ test('私聊非主人目标不借主人身份，pre-gate阻止名单外目标且
 test('私聊主动门禁异常fail-closed；未知登录不误判掉线但明确掉线阻止', async (t) => {
   const h = await fixture(t)
   h.kernel.onebot.loginOk = false
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await settle(); await settle()
   assert.equal(h.ctx._prompts.length, 0)
   h.kernel.onebot.loginOk = true
@@ -128,7 +135,7 @@ test('before-turn等待时热移除私聊目标，恢复后不得建会话或提
   const h = await fixture(t)
   let resume
   h.kernel.pipeline.use('before-turn', async () => { await new Promise((resolve) => { resume = resolve }) }, { order: 0 })
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => resume)
   h.kernel.pacing.apply({ reply: { enabled: true, privateChats: [] } })
   resume()
@@ -141,7 +148,7 @@ test('before-turn等待时热移除私聊目标，恢复后不得建会话或提
 test('主动准入失败静默清pending且不污染activeTurns', async (t) => {
   const h = await fixture(t)
   h.ctx.setPromptHandler(async () => { throw new Error('private admission failed') })
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => h.ctx._prompts.length)
   await settle(); await settle()
   assert.equal(h.kernel.pendingTurns.size, 0)
@@ -160,7 +167,7 @@ test('首次配置私聊目标在pacing构造阶段即可保存基线（无kerne
 test('已知非好友仍走原私聊门禁拦截（不复制好友规则）', async (t) => {
   const h = await fixture(t, { qq: MEMBER_QQ })
   h.kernel.state.privateFriendGate = { at: Date.now(), ids: new Set([ADMIN_QQ]), failedAt: 0 }
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await settle(); await settle()
   assert.equal(h.ctx._prompts.length, 0)
   assert.equal(h.fake.sent.length, 0)
@@ -174,7 +181,7 @@ test('建会话等待期间名单变化，提交前再次拦住；不留下pendi
     await new Promise((resolve) => { resume = resolve })
     return create(...args)
   }
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => resume)
   h.kernel.pacing.apply({ reply: { enabled: true, privateChats: [] } })
   resume()
@@ -188,7 +195,7 @@ test('私聊主动before-turn等待期间卸载，恢复后不创建会话', asy
   const h = await fixture(t)
   let resume
   h.kernel.pipeline.use('before-turn', async () => { await new Promise((resolve) => { resume = resolve }) }, { order: 0 })
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => resume)
   for (const fn of h.ctx._effects) fn()
   resume()
@@ -201,7 +208,7 @@ test('私聊主动before-turn等待期间卸载，恢复后不创建会话', asy
 
 test('私聊计时重启恢复，不重置unanswered或已保留的未来机会', async (t) => {
   const h = await fixture(t)
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => h.ctx._prompts.length)
   const { exec } = started(h)
   await h.ctx._registeredTools.get('mcp__qq__send_message').execute({ target: h.key, text: '分享一个小念头' }, exec)
@@ -223,7 +230,7 @@ test('候选初始化期间真人私聊到达：只提交正常回复，静默�
   h.kernel.pipeline.use('before-turn', async (ev) => {
     if (ev.wake?.kind === 'proactive') await new Promise((resolve) => { resume = resolve })
   }, { order: 0 })
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => resume)
   h.fake.pushEvent(h.fake.privateMessage({ text: '刚才想起一件事' }))
   await waitFor(() => h.ctx._prompts.length === 1)
@@ -245,7 +252,7 @@ test('跨入免打扰：私聊候选等待建会话时取消准入，普通私�
     await new Promise((resolve) => { resume = resolve })
     return create(...args)
   }
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => resume)
   quiet = true
   resume()
@@ -264,7 +271,7 @@ test('跨入免打扰：主动/续聊正文与媒体停止，普通轮正文媒�
   let quiet = false
   h.kernel.pacing.isQuietTime = () => quiet
   const send = h.ctx._registeredTools.get('mcp__qq__send_message')
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => h.ctx._prompts.length)
   const { exec, turn } = started(h)
   await send.execute({ target: h.key, text: '时段之前可以发' }, exec)
@@ -286,8 +293,8 @@ test('群冷场候选遵守静态和运行时屏蔽，只有未屏蔽群拉取�
   const h = await fixture(t, { groups: [allowed, staticIgnored, runtimeIgnored], gate: { ignoreGroups: [staticIgnored] } })
   h.kernel.state.runtimeIgnore.add(runtimeIgnored)
   const historyTargets = []
-  h.kernel.dsh.fetchGroupContext = async (ev) => { historyTargets.push(ev.chatKey); return '' }
-  h.kernel.pacing.tickNow()
+  h.kernel.dsh.fetchGroupContextDetailed = async (ev) => { historyTargets.push(ev.chatKey); return { block: '', images: [] } }
+  tickRecovery(h)
   await waitFor(() => h.ctx._prompts.length)
   await settle()
   assert.deepEqual(historyTargets, [`group:${allowed}`])
@@ -299,7 +306,7 @@ test('群冷场候选遵守静态和运行时屏蔽，只有未屏蔽群拉取�
 test('群冷场候选带本群记忆、表情和字数上限，不称群里正聊着', async (t) => {
   const h = await fixture(t, { groups: [20001], maxChars: 37 })
   fs.writeFileSync(path.join(h.dataDir, 'qq-memory', '20001.md'), '- 群聊约定：周末分享好玩的事')
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => h.ctx._prompts.length)
   const text = h.ctx._prompts[0].content[0].text
   assert.match(text, /主动接话候选/)
@@ -320,7 +327,10 @@ test('群主动/续聊候选跨入免打扰：异步历史完成后不再提交'
   h.kernel.pacing.stop()
   // 用真实机会时间配合Date.now推进，不修改调度实现。
   let resume
-  h.kernel.dsh.fetchGroupContext = async () => { await new Promise((resolve) => { resume = resolve }); return '' }
+  h.kernel.dsh.fetchGroupContextDetailed = async () => {
+    await new Promise((resolve) => { resume = resolve })
+    return { block: '', images: [] }
+  }
   const now = Date.now
   let advanced = 0
   Date.now = () => now() + advanced
@@ -351,7 +361,7 @@ test('主动拆条第一条后跨入免打扰，延迟尾条重过最终守卫�
     return sending
   }
   h.kernel.deliver.onDecorate((out) => { if (out.blocked) guardedTail = true })
-  h.kernel.pacing.tickNow()
+  tickRecovery(h)
   await waitFor(() => h.ctx._prompts.length)
   const { exec } = started(h)
   await h.ctx._registeredTools.get('mcp__qq__send_message').execute({ target: h.key, text: '今天想分享一件开心的小事。刚好也让我想起了你。' }, exec)

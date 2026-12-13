@@ -106,7 +106,7 @@ test('2. 唯一出站口 deliver：先抽 [AT:] 再六项脱敏；主人私聊�
   assert.equal(r4.mode, 'forward-fallback', '卡片失败降级普通分段')
 })
 
-test('3. 入站协调：黑名单拦截不写留档；纯 @ 先应答再照常开一轮；/help 零 token', async (t) => {
+test('3. 入站协调：黑名单拦截不写留档；纯 @ 应答并照常开一轮；/help 零 token', async (t) => {
   const h = await bootKernel({
     config: {
       pacing: { merge: { enabled: false } },
@@ -129,7 +129,7 @@ test('3. 入站协调：黑名单拦截不写留档；纯 @ 先应答再照常�
   })
   assert.equal(h.ctx._prompts.length, 0, '黑名单用户不触发模型')
 
-  // 纯 @：先回罐头话（零 token 秒回），再照常开一轮（2026-11-04 起「接续窗口」删除，
+  // 纯 @：独立发送应答，合批等待结束后照常开一轮（2026-11-04 起「接续窗口」删除，
   // 改由等待槽接住补发的正文；5 秒没人补正文也照常开一轮，模型看群上文回答"先发正文再 @"）
   await emitRaw(h.kernel, {
     post_type: 'message',

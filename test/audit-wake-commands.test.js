@@ -180,8 +180,8 @@ test('WAKE-A2/B 纯 @ 无正文 → 罐头话秒回；等待期补的正文并�
     sender: { user_id: MEMBER_QQ, nickname: '群友' },
     message: [{ type: 'at', data: { qq: '999999' } }],
   })
-  assert.equal(h.sent.length, 1, '立即回一句罐头话')
-  assert.ok(h.sent[0].wire.includes('[CQ:reply,id=11]'), '罐头话引用呼叫消息')
+  const ack = await waitFor(() => h.sent[0], { label: '独立的呼叫应答' })
+  assert.ok(ack.wire.includes('[CQ:reply,id=11]'), '应答引用呼叫消息')
   assert.equal(h.ctx._prompts.length, 0, '等待期内还没进模型')
 
   await emitRaw(h.kernel, memberGroupEvent('今天天气怎么样', { id: 12, qq: MEMBER_QQ }))
@@ -190,6 +190,133 @@ test('WAKE-A2/B 纯 @ 无正文 → 罐头话秒回；等待期补的正文并�
   const wakeEvent = h.tap.events.find((e) => e.messageId === 11)
   assert.equal(wakeEvent.wake.kind, 'at', '这一轮的唤醒仍是那条纯 @')
 })
+
+for (const { label, kind, options } of [
+  { label: '纯 @', kind: 'at', options: {} },
+  { label: '纯呼名', kind: 'keyword', options: { at: false, text: '小助手呀' } },
+  { label: '纯引用', kind: 'quote', options: { at: false, replyTo: -30 } },
+]) {
+  test(`WAKE-ACK ${label} 先开合批槽，慢应答不挡补发正文`, { timeout: 8000 }, async (t) => {
+    const h = await boot(t, {
+      gate: { keywords: '*: 小助手' },
+      config: { pacing: { merge: { enabled: true, waitMs: 60_000 } } },
+    })
+    const chatKey = `group:${GROUP_ID}`
+    const sending = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    t.after(() => release.resolve())
+    h.kernel.onebot.msgById = async () => ({
+      sender: { user_id: h.kernel.onebot.selfId }, message: '本机器人的上一条消息',
+    })
+    const send = h.kernel.onebot.sendMessage
+    h.kernel.onebot.sendMessage = async (target, wire) => {
+      sending.resolve({ target, wire, busy: h.kernel.pacing.busy(chatKey) })
+      await release.promise
+      return send(target, wire)
+    }
+
+    const call = emitRaw(h.kernel, groupAtEvent({ text: '', messageId: -31, userId: MEMBER_QQ, ...options }))
+    try {
+      const attempt = await sending.promise
+      assert.equal(attempt.target, chatKey)
+      assert.match(attempt.wire, /\[CQ:reply,id=-31\]/)
+      assert.equal(attempt.busy, true, '发送前已开等待槽')
+      assert.equal(h.tap.last().wake.kind, kind)
+      await call
+      await emitRaw(h.kernel, memberGroupEvent('补发的正文', { id: 32, qq: MEMBER_QQ }))
+      assert.equal(h.ctx._prompts.length, 0, '等待槽尚未封批')
+      await h.kernel.pacing.flush(chatKey)
+      assert.equal(h.sent.length, 0, '应答还在等协议端')
+      assert.equal(h.ctx._prompts.length, 1)
+      assert.match(h.ctx._prompts[0].content[0].text, /补发的正文/)
+    } finally {
+      release.resolve()
+      await call
+    }
+    await waitFor(() => h.sent.length === 1, { label: '独立应答发出' })
+  })
+}
+
+test('WAKE-ACK 发送失败只记日志，同群同一人从尝试开始去重 20 秒', { timeout: 8000 }, async (t) => {
+  const h = await boot(t)
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const sending = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  t.after(() => release.resolve())
+  const attempts = []
+  const warned = Promise.withResolvers()
+  t.mock.method(h.kernel.log, 'warn', (text) => {
+    if (text.includes('呼叫应答发送失败')) warned.resolve(text)
+  })
+  const send = h.kernel.onebot.sendMessage
+  h.kernel.onebot.sendMessage = async (target, wire) => {
+    attempts.push({ target, wire })
+    if (attempts.length === 1) {
+      sending.resolve()
+      await release.promise
+      throw new Error('模拟协议端发送失败')
+    }
+    return send(target, wire)
+  }
+  const call = (id, { userId = MEMBER_QQ, groupId = GROUP_ID } = {}) => emitRaw(h.kernel, {
+    ...groupAtEvent({ text: '', messageId: id, userId }), group_id: groupId,
+  })
+
+  const first = call(41)
+  try {
+    await sending.promise
+    await first
+    await call(42)
+    assert.equal(attempts.length, 1, '应答仍在发送时也去重')
+    assert.equal(h.ctx._prompts.length, 2, '两次呼叫均准入')
+  } finally {
+    release.resolve()
+    await first
+  }
+  assert.match(await warned.promise, /模拟协议端发送失败/)
+  t.mock.timers.tick(19_999)
+  await call(43)
+  assert.equal(attempts.length, 1, '失败后也保留原去重窗口')
+  assert.equal(h.ctx._prompts.length, 3)
+  assert.equal(h.sent.length, 0, '发送失败没有额外回执')
+
+  await call(44, { userId: OTHER_QQ })
+  await call(45, { groupId: GROUP_ID + 1 })
+  t.mock.timers.tick(1)
+  await call(46)
+  assert.deepEqual(attempts.map(({ target, wire }) => [target, wire.match(/id=(\d+)/)?.[1]]), [
+    [`group:${GROUP_ID}`, '41'], [`group:${GROUP_ID}`, '44'], [`group:${GROUP_ID + 1}`, '45'], [`group:${GROUP_ID}`, '46'],
+  ])
+  assert.equal(h.ctx._prompts.length, 6)
+})
+
+for (const [label, stop] of [
+  ['重置', (h) => h.kernel.resetLine(`group:${GROUP_ID}`)],
+  ['卸载', (h) => h.dispose()],
+]) {
+  test(`WAKE-ACK 等待出站装饰时${label}，旧应答不发送`, { timeout: 8000 }, async (t) => {
+    const h = await boot(t, { config: { pacing: { merge: { enabled: true, waitMs: 60_000 } } } })
+    const entered = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    t.after(() => release.resolve())
+    h.kernel.deliver.onDecorate(async (out) => {
+      if (out.replyTo !== 51) return
+      entered.resolve()
+      await release.promise
+    })
+    const call = emitRaw(h.kernel, groupAtEvent({ text: '', messageId: 51, userId: MEMBER_QQ }))
+    await entered.promise
+    try {
+      await stop(h)
+    } finally {
+      release.resolve()
+      await call
+    }
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(h.sent.length, 0)
+    assert.equal(h.ctx._prompts.length, 0)
+  })
+}
 
 test('WAKE-C 唤醒词+内容一条发完 → keyword 唤醒，不开窗口', async (t) => {
   const h = await boot(t, { gate: { keywords: '*: 小助手' } })
@@ -819,7 +946,8 @@ test('send_message 去重集成：并发、自动拆条、撤回成功与失败'
   assert.ok(r1.parts.every((p) => p.status === 'sent' && p.message_id))
   assert.equal(h.sent.filter((s) => s.kind === 'msg').length, 2)
   h.kernel.turnBySession.set('sid-dedupe-integration', { chatKey: chat })
-  assert.equal((await send.execute({ target: chat, text: first }, exec)).duplicate, undefined, '下一轮正常发送')})
+  assert.equal((await send.execute({ target: chat, text: first }, exec)).duplicate, undefined, '下一轮正常发送')
+})
 
 test('WAKE-NOTICE 无身份 notice（点赞 profile_like / bot_offline）：不建会话、不进模型、不留出站', async (t) => {
   const h = await boot(t)
@@ -833,7 +961,7 @@ test('WAKE-NOTICE 无身份 notice（点赞 profile_like / bot_offline）：不�
     times: 1,
     time: Math.floor(Date.now() / 1000),
   })
-  await emitRaw(h.kernel, { post_type: 'notice', notice_type: 'bot_offline', user_id: 3505422215 })
+  await emitRaw(h.kernel, { post_type: 'notice', notice_type: 'bot_offline', user_id: 123456789 })
   await sleep(150)
   assert.equal(h.ctx._prompts.length, 0, 'notice 不进模型')
   assert.equal(h.ctx._sessions.size, 0, '不建 DSH 会话（曾经的 private:undefined）')
@@ -842,11 +970,11 @@ test('WAKE-NOTICE 无身份 notice（点赞 profile_like / bot_offline）：不�
 
 test('normalizeEvent：无 user_id/group_id 的 notice 直接丢；正常 poke/入群不受影响', async () => {
   const { normalizeEvent } = await import('../kernel/format.js')
-  assert.equal(normalizeEvent({ post_type: 'notice', notice_type: 'notify', sub_type: 'profile_like', operator_id: 1 }, 3505422215), null)
-  assert.equal(normalizeEvent({ post_type: 'notice', notice_type: 'bot_offline' }, 3505422215), null)
-  const poke = normalizeEvent({ post_type: 'notice', notice_type: 'notify', sub_type: 'poke', group_id: GROUP_ID, user_id: MEMBER_QQ, target_id: 3505422215 }, 3505422215)
+  assert.equal(normalizeEvent({ post_type: 'notice', notice_type: 'notify', sub_type: 'profile_like', operator_id: 1 }, 123456789), null)
+  assert.equal(normalizeEvent({ post_type: 'notice', notice_type: 'bot_offline' }, 123456789), null)
+  const poke = normalizeEvent({ post_type: 'notice', notice_type: 'notify', sub_type: 'poke', group_id: GROUP_ID, user_id: MEMBER_QQ, target_id: 123456789 }, 123456789)
   assert.ok(poke, '群戳一戳仍要进管线（intercept 回戳）')
   assert.equal(poke.chatKey, `group:${GROUP_ID}`)
-  const inc = normalizeEvent({ post_type: 'notice', notice_type: 'group_increase', group_id: GROUP_ID, user_id: MEMBER_QQ }, 3505422215)
+  const inc = normalizeEvent({ post_type: 'notice', notice_type: 'group_increase', group_id: GROUP_ID, user_id: MEMBER_QQ }, 123456789)
   assert.ok(inc, '入群通知仍要进管线（group-welcome 用）')
 })

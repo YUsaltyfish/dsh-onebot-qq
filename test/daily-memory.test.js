@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDailyAccumulator } from '../plugins/group-memory/daily.js'
+import { createDailyAccumulator, normalizeManagedDocument } from '../plugins/group-memory/daily.js'
 import { memoryModelSelection } from '../plugins/group-memory/model.js'
 import { nextDailyAt, selectInteractions, sourceId, applyOperations } from '../plugins/group-memory/daily.js'
 
@@ -184,6 +184,124 @@ test('progress is idempotent per state and no-new run succeeds without replay', 
   // 同一批素材不会重复处理
   assert.equal((await h.run()).calls, 0)
   assert.equal(sourceId(row(ts, 1, 'wake')).length, 64)
+})
+
+const progressFile = (h) => path.join(h.dir, 'state', 'group-memory-daily.json')
+const memoryFile = (h) => path.join(h.memory, '123456.md')
+const storedProgress = (h) => JSON.parse(fs.readFileSync(progressFile(h), 'utf8')).groups['123456']
+const footerOf = (raw) => JSON.parse(/<!-- qq-memory-v1:(\{[^\n]*\}) -->\s*$/.exec(raw)[1])
+
+function failNextRename(t, file, when = () => true) {
+  const rename = fs.renameSync
+  let failed = false
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (!failed && to === file && when(from)) {
+      failed = true
+      throw new Error('模拟写入中断')
+    }
+    return rename(from, to)
+  })
+}
+
+function receiptFixture(t) {
+  const h = fixture(t, async ({ prompt }, acc) => {
+    const target = /本任务仅属于 ([^，]+)/.exec(prompt)[1]
+    acc.submit({ target, operations: JSON.stringify([
+      { op: 'add', section: 'stable', text: '一条合成记忆', sourceIds: sourceFromPrompt(prompt) },
+    ]) })
+  })
+  const ts = h.acc.status().baselineAt + 1
+  h.append([row(ts, 1, '合成输入'), row(ts + 1, 2, '合成回复', { dir: 'out', triggerMsgId: 1 })])
+  return h
+}
+
+for (const phase of ['预写回执', '替换正文']) {
+  test(`记忆${phase}失败后，重启只重试未写入的批次`, async (t) => {
+    const h = receiptFixture(t)
+    if (phase === '预写回执') {
+      failNextRename(t, progressFile(h), (from) => Boolean(JSON.parse(fs.readFileSync(from, 'utf8')).groups['123456']?.pendingCommit))
+    } else {
+      failNextRename(t, memoryFile(h))
+    }
+    const failed = await h.run()
+    assert.match(failed.failed[0].detail, /模拟写入中断/)
+    assert.equal(fs.existsSync(memoryFile(h)), false)
+    assert.equal(Boolean(storedProgress(h)?.pendingCommit), phase === '替换正文')
+    h.restart()
+    assert.equal((await h.run()).calls, 1)
+    assert.deepEqual(sourceFromPrompt(h.prompts[1]), sourceFromPrompt(h.prompts[0]))
+    assert.deepEqual(storedProgress(h).seen, sourceFromPrompt(h.prompts[0]))
+    assert.equal(storedProgress(h).pendingCommit, undefined)
+    assert.equal((fs.readFileSync(memoryFile(h), 'utf8').match(/一条合成记忆/g) || []).length, 1)
+    assert.equal((await h.run()).calls, 0)
+  })
+}
+
+for (const edit of ['控制台保留批次号', '外部改写丢失批次号']) {
+  test(`写入成功后进度保存失败，${edit}时按回执恢复`, async (t) => {
+    const h = receiptFixture(t)
+    failNextRename(t, progressFile(h), (from) => fs.existsSync(memoryFile(h))
+      && !JSON.parse(fs.readFileSync(from, 'utf8')).groups['123456']?.pendingCommit)
+    const failed = await h.run()
+    assert.match(failed.failed[0].detail, /模拟写入中断/)
+    const receipt = storedProgress(h).pendingCommit
+    const raw = fs.readFileSync(memoryFile(h), 'utf8')
+    assert.equal(footerOf(raw).lastBatchId, receipt.batchId)
+    assert.deepEqual(receipt.sourceIds, sourceFromPrompt(h.prompts[0]))
+    assert.equal(storedProgress(h).seen, undefined)
+    assert.throws(() => h.acc.submit({ batchId: receipt.batchId, target: 'group:123456', operations: '[]' }), /No active/)
+
+    const visible = '# 对话记忆\n\n## 稳定记忆\n- [1] 保留我的手工编辑\n'
+    const edited = edit === '控制台保留批次号' ? normalizeManagedDocument(visible, raw) : visible
+    fs.writeFileSync(memoryFile(h), edited)
+    const ts = h.acc.status().baselineAt + 3
+    h.append([row(ts, 3, '另一群输入'), row(ts + 1, 4, '另一群回复', { dir: 'out', triggerMsgId: 3 })], '234567')
+    h.restart()
+    const result = await h.run()
+    assert.equal(result.calls, 1, '只有其他会话进入模型')
+    assert.deepEqual(result.updated, ['234567'])
+    assert.equal(fs.readFileSync(memoryFile(h), 'utf8'), edited)
+    if (edit === '控制台保留批次号') {
+      assert.equal(footerOf(edited).lastBatchId, receipt.batchId)
+      assert.deepEqual(result.pending, [])
+      assert.deepEqual(storedProgress(h).seen, receipt.sourceIds)
+      assert.equal(storedProgress(h).pendingCommit, undefined)
+    } else {
+      assert.match(result.pending[0].reason, /核对正文和历史版本/)
+      assert.equal(result.pending[0].gid, '123456')
+      assert.deepEqual(storedProgress(h).pendingCommit, receipt)
+      assert.equal(storedProgress(h).seen, undefined)
+    }
+    assert.equal((await h.run()).calls, 0)
+  })
+}
+
+test('旧页脚来源在下一次提交迁入进度，空操作不改已提交的正文', async (t) => {
+  const h = fixture(t, async (_, acc) => {
+    acc.submit({ target: 'group:123456', operations: '[]' })
+  })
+  const ts = h.acc.status().baselineAt + 1
+  const interactions = (id) => [row(ts + id, id, '输入'), row(ts + id + 1, id + 1, '回复', { dir: 'out', triggerMsgId: id })]
+  const oldRows = interactions(1)
+  const oldSources = oldRows.map(sourceId)
+  const visible = '# 对话记忆\n\n<!-- qq-memory-managed -->\n\n## 稳定记忆\n- [1] 旧版条目\n'
+  const legacy = `${visible}\n<!-- qq-memory-v1:${JSON.stringify({ entries: [], processed: oldSources })} -->\n`
+  const edited = normalizeManagedDocument(visible, legacy)
+  assert.deepEqual(footerOf(edited).processed, oldSources)
+  fs.mkdirSync(h.memory, { recursive: true })
+  fs.writeFileSync(memoryFile(h), edited)
+  h.append(oldRows)
+  h.append(interactions(3))
+  assert.equal((await h.run()).calls, 1)
+  assert.deepEqual(sourceFromPrompt(h.prompts[0]), interactions(3).map(sourceId))
+  const saved = fs.readFileSync(memoryFile(h), 'utf8')
+  assert.equal(footerOf(saved).processed, undefined)
+  assert.ok(footerOf(saved).lastBatchId)
+  assert.deepEqual(storedProgress(h).seen, [...oldSources, ...interactions(3).map(sourceId)])
+  h.append(interactions(5))
+  assert.equal((await h.run()).calls, 1)
+  assert.equal(fs.readFileSync(memoryFile(h), 'utf8'), saved)
+  assert.equal((await h.run()).calls, 0)
 })
 
 test('old entries are randomly forgotten after 3 days; promises are never forgotten', async (t) => {

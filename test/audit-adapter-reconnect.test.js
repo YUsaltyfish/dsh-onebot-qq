@@ -143,6 +143,10 @@ test('适配器头像：数字号与昵称共享缓存；目录与缓存时长�
   assert.equal(reconfigured.cached, false)
   assert.equal(calls, 3)
 
+  const forced = await adapter.fetchAvatar('group:20001', '50001', { fresh: true })
+  assert.equal(forced.cached, false, 'fresh:true 跳过缓存重新下载（对方刚换头像）')
+  assert.equal(calls, 4)
+
   adapter.applyConfig({ avatarDir: '', avatarCacheHours: 0 })
   assert.equal(adapter.avatarDir, path.join(dataDir, 'default-avatars'))
   assert.equal(adapter.avatarCacheHours, 24)

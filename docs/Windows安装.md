@@ -4,7 +4,7 @@
 > 全程只用 Windows 自带工具 + PowerShell；不需要 WSL、不需要 bash、不需要管理员权限（安装 Node 时除外）。
 > 本文提供待部署机执行的验证步骤；Windows CI / 路径测试不等于已完成真实 QQ 真机验收。每一步都有「怎么确认成功」，卡住时看 [排错](排错.md) 的 Windows 部分。
 > 本文是 Windows 专用全流程；通用安装 / 升级 / 卸载 / 回滚见 [安装与卸载](安装与卸载.md)。
-> §三 给的是**任意 OneBot v11 协议端**的通用步骤；本机线上在用的是 **SnowLuma**（有 Windows x64 发行包），专属接法见 §三末「用 SnowLuma（可选，本机在用）」。
+> §三 给的是**任意 OneBot v11 协议端**的通用步骤；使用 **SnowLuma**（有 Windows x64 发行包）时，专属接法见 §三末「用 SnowLuma（可选）」。
 
 ## 零、版本与前置
 
@@ -14,7 +14,7 @@
 | Node.js | **>= 22 LTS** | `node --version` → `v22.x` |
 | DSH | **>= 0.2.1-rc.2 < 0.3.0** | `dsh --version` |
 | OneBot v11 协议端 | 任意近期版本（如 SnowLuma 等实现） | 协议端 WebUI 能打开、QQ 已登录、WS `3001` / HTTP `3000` 可访问 |
-| SnowLuma（可选，本机在用） | v2.2.0，OneBot v11 实现；发行包分「完整版（内置 Node 24）」与「lite（需 Node 24.22.1+）」 | 见 §三末「用 SnowLuma（可选，本机在用）」 |
+| SnowLuma（可选） | v2.2.0，OneBot v11 实现；发行包分「完整版（内置 Node 24）」与「lite（需 Node 24.22.1+）」 | 见 §三末「用 SnowLuma（可选）」 |
 | QQ 账号 | 建议小号 | — |
 
 > 术语：**DSH** 是跑机器人的宿主（`dsh web` 起 Web 服务）；**协议端** 是连 QQ 的 OneBot v11 实现（SnowLuma、OneBot 等，任选其一）；
@@ -45,10 +45,10 @@ dsh web          # 首次启动会初始化 web profile（%USERPROFILE%\.dsh\pro
 ## 三、安装并配置 OneBot 协议端
 
 > 下面给的是**通用步骤**：任选一个 OneBot v11 实现（SnowLuma、OneBot 等）都能照做。
-> 想用 **SnowLuma**（本机在用的实现）就跳到本节最后的「用 SnowLuma（可选，本机在用）」，接完回来继续 §四。
+> 想用 **SnowLuma** 就跳到本节最后的「用 SnowLuma（可选）」，接完回来继续 §四。
 
 1. 按协议端自己的文档安装并启动它（多数实现会自带/拉起 QQ 客户端），按它自己的界面登录 QQ。
-2. 打开协议端**自身的 WebUI**（本机在用的 SnowLuma 默认 <http://127.0.0.1:5099>，其它实现见其文档），用手机 QQ **扫码登录**小号。
+2. 打开协议端**自身的 WebUI**（SnowLuma 默认 <http://127.0.0.1:5099>，其它实现见其文档），用手机 QQ **扫码登录**小号。
 3. 在它的 **OneBot v11** 配置里开启两个服务（都在 `127.0.0.1`，不要暴露公网）：
    - **WebSocket 服务（正向）**：常见默认端口 `3001`
    - **HTTP 服务 / HTTP API**：常见默认端口 `3000`
@@ -58,7 +58,7 @@ dsh web          # 首次启动会初始化 web profile（%USERPROFILE%\.dsh\pro
 > OneBot 配置的存放位置与界面各实现不同（多数在协议端自己的配置目录里），以该实现的官方文档为准。
 > **验证**：PowerShell 里执行 `curl.exe http://127.0.0.1:3000` 应能连上（返回 JSON/404 都算 TCP 通；强制鉴权的实现返回 401 也算 TCP 通）。
 
-### 用 SnowLuma（可选，本机在用）
+### 用 SnowLuma（可选）
 
 SnowLuma v2.2.0 也是 OneBot v11 实现，有 Windows x64 发行包。接法和上面的通用步骤基本一样，差别就三点：**它不启动 QQ**、**token 是强制的**、**登录只有扫码**。
 
