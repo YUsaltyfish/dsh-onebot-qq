@@ -41,7 +41,7 @@ test('updates serialize the read and asynchronous mutation across store instance
   const b = other.update((raw) => {
     secondStarted = true
     assert.equal(raw.pacing.reply.maxChars, 7)
-    raw.outbound.quoteAfterMsgs = 4
+    raw.outbound.groupContextCount = 4
   })
   await Promise.resolve()
   assert.equal(secondStarted, false)
@@ -49,7 +49,7 @@ test('updates serialize the read and asynchronous mutation across store instance
   await Promise.all([a, b])
   const raw = store.read()
   assert.equal(raw.pacing.reply.maxChars, 7)
-  assert.equal(raw.outbound.quoteAfterMsgs, 4)
+  assert.equal(raw.outbound.groupContextCount, 4)
 })
 
 test('a failed reload rolls back before the queued save can report success', async (t) => {
@@ -100,7 +100,7 @@ test('queued update reads the rolled-back base, while a different file is not bl
   await entered.promise
   const b = store.update((raw) => {
     assert.equal(raw.pacing.reply.maxChars, before)
-    raw.outbound.quoteAfterMsgs = 5
+    raw.outbound.groupContextCount = 5
   })
   await other.store.update((raw) => { raw.pacing.reply.maxChars = 8 })
   assert.equal(calls, 1, 'a different config file progresses independently')
@@ -108,7 +108,7 @@ test('queued update reads the rolled-back base, while a different file is not bl
   await rejected
   await b
   assert.equal(store.read().pacing.reply.maxChars, before)
-  assert.equal(store.read().outbound.quoteAfterMsgs, 5)
+  assert.equal(store.read().outbound.groupContextCount, 5)
 })
 
 test('mutation and validation failures release the queue without changing disk', async (t) => {
@@ -167,7 +167,7 @@ test('all config-writing endpoint kinds read the latest state inside the transac
   })
   await entered.promise
   const requests = [
-    ['set', { key: 'outbound.quoteAfterMsgs', value: 4 }],
+    ['set', { key: 'outbound.replyMaxLength', value: 4000 }],
     ['module', { id: 'gate-wake', on: false }],
     ['group', { kind: 'ignore', op: 'add', group_id: 123456 }],
     ['group', { kind: 'ignore', op: 'add', group_id: 234567 }],
@@ -179,8 +179,7 @@ test('all config-writing endpoint kinds read the latest state inside the transac
   await first
   for (const result of await Promise.all(requests)) assert.equal(result.ok, true, result.error)
   const raw = readJsonFile(configPath)
-  assert.equal(raw.outbound.replyMaxLength, 3456)
-  assert.equal(raw.outbound.quoteAfterMsgs, 4)
+  assert.equal(raw.outbound.replyMaxLength, 4000)
   assert.equal(raw.pluginConfig['gate-wake'].enabled, false)
   assert.deepEqual(raw.pluginConfig['gate-wake'].ignoreGroups, [123456, 234567])
   assert.equal(raw.pluginConfig['group-memory'].maxBytes, 30000)

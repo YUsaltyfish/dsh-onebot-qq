@@ -65,42 +65,22 @@ test('去重：成功撤回的id可重发，其他消息仍去重', async () => 
   assert.equal((await h.send(second)).duplicate, true)
 })
 
-test('拆条批次：首条失败不发尾条；尾条失败返回部分状态并锁定改写及短句', async () => {
-  for (const failAt of [1, 2, 0]) {
-    let calls = 0
-    const sent = []
-    const deliver = createDeliver({
-      onebot: { sendMessage: async () => {
-        calls += 1
-        if (calls === failAt) throw new Error('offline')
-        return calls
-      } },
-      log: { info() {}, warn() {}, error() {} },
-      onAfterSend: (r) => sent.push(r.text),
-      outboundHooks: [(out) => {
-        if (out.fromTool) {
-          out.text = first
-          out.splitPlan = { parts: [first, second, '第三条需要等第二条成功。'], delayMs: 0 }
-        }
-      }],
-    })
-    const dedupe = createTurnSendDedupe(), turn = {}
-    const send = (text) => dedupe.send(turn, 'private:10001', text,
-      () => deliver('private:10001', text, { fromTool: true, turnCtx: turn }))
-    if (failAt === 1) {
-      await assert.rejects(send(first + second), /offline/)
-      assert.equal(calls, 1)
-      assert.deepEqual(sent, [])
-    } else {
-      const batch = await send(first + second)
-      assert.equal(batch.status, failAt ? 'partial' : 'sent')
-      assert.deepEqual(batch.parts.map((p) => p.status), failAt ? ['sent', 'unknown', 'not_sent'] : ['sent', 'sent', 'sent'])
-      const before = calls
-      assert.equal((await send('换一种表达再说一遍。')).batchLocked, true)
-      assert.equal((await send('嗯。')).batchLocked, true)
-      dedupe.forget(turn, batch.messageId)
-      assert.equal((await send(first)).batchLocked, true)
-      assert.equal(calls, before)
-    }
-  }
+test('单次出站：长文调用一次发送；相同内容仍由同轮去重', async () => {
+  let calls = 0
+  const text = `${first}${second}`
+  const deliver = createDeliver({
+    onebot: { sendMessage: async () => { calls += 1; return calls } },
+    log: { info() {}, warn() {}, error() {} },
+  })
+  const dedupe = createTurnSendDedupe(), turn = {}
+  const send = () => dedupe.send(turn, 'private:10001', text,
+    () => deliver('private:10001', text, { turnCtx: turn }))
+
+  const result = await send()
+  assert.equal(calls, 1)
+  assert.equal(result.text, text)
+  assert.equal(result.split, undefined)
+  assert.equal(result.parts, undefined)
+  assert.equal((await send()).duplicate, true)
+  assert.equal(calls, 1)
 })

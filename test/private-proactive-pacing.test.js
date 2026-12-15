@@ -39,7 +39,7 @@ test('private defaults and allowlist normalize; no history waits for startup bas
   await tick()
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0], { chatKey: 'private:12345', groupId: null, userId: '12345',
-    isGroup: false, reason: 'silence', score: 1, silenceMs: 4 * HOUR, unanswered: 0 })
+    isGroup: false, reason: 'silence', silenceMs: 4 * HOUR, unanswered: 0 })
   assert.equal(p.stats().groups.length, 0)
   assert.equal(p.stats().recent[0].chatKey, 'private:12345')
 })

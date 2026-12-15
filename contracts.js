@@ -31,7 +31,7 @@ export const STAGES = ['pre-gate', 'passive-tap', 'intercept', 'wake', 'before-t
  *  `deliver()` 内部顺序（**内核硬编码，不可改**）：
  *    1. extractAt   —— 抽 `[AT:名字]` / `[AT:qq=号]`（必须在脱敏前！）
  *    2. sanitize    —— 六项脱敏 + toWellFormedText（唯一豁免：主人私聊）
- *    3. decorate    —— ← 插件挂这里（引用锚定夺 / 长文卡片 / 拆条）
+ *    3. decorate    —— ← 插件挂这里（长文卡片等出站适配）
  *    4. send+archive—— 发协议端 + 写 out 留档
  */
 export const OUTBOUND_PHASE = 'decorate'
@@ -101,8 +101,6 @@ export function createTurnContext(ev) {
     triggerMsgId: ev.messageId,
     isMaster: ev.sender?.isMaster === true && ev._scratch?.mergedIsMaster !== false,
     wakeKind: ev.wake?.kind ?? 'private',
-    arrivalSequence: Number(ev?._scratch?.arrivalSequence || 0), // 触发消息入站序号，覆盖管线/准入等待期间
-    arrivedDuringTurn: 0,     // 兼容统计：本轮开始后同群又来了几条
     stickersSent: 0,          // 本轮已发几张表情包（上限由表情包配置决定）
     startedAt: Date.now(),
     promptText: '',           // before-turn 结束后由内核填最终文本
@@ -116,12 +114,10 @@ export function createTurnContext(ev) {
  * @property {string} target        'group:123' | 'private:456'
  * @property {string} text          正文（已脱敏；插件不要回写敏感内容）
  * @property {number[]} ats         要 @ 的 QQ 号
- * @property {number|null} replyTo  引用哪条（null=不引用；decorate 阶段可改）
+ * @property {number|null} replyTo  引用哪条（null=不引用；仅按显式工具参数设置）
  * @property {'plain'|'reply'|'at'|'forward'} mode  最终发送形态
  * @property {boolean} [noForward]   true = 不许套长文卡片（主动接话轮用）
  * @property {object|null} turnCtx  本轮上下文（主动接话轮 = wakeKind 'proactive'）
- * @property {{parts: string[], delayMs: number}} [splitPlan] persona-voice 规划；由唯一出站口顺序发送并返回批次状态
- * @property {boolean} fromTool      true = 模型经 send_message 发的正文（拆条等加工只对它做）
  */
 
 /**
@@ -155,7 +151,7 @@ export function createTurnContext(ev) {
  * | `bot.deliver(target, text, opts?)` | **唯一出站口**；`opts={ replyTo, ats, turnCtx }` |
  * | `bot.sendMedia(target, cqBody, caption)` | 发图/媒体（内部走 deliver 的脱敏 + 留档） |
  * | `bot.state` | ChatState 访问器：`{ get(chatKey), turns }` |
- * | `bot.pacing` | 回复节奏（内核级）：`{ config, stats(), submit, noteInbound, interestFor(ev) }` —— 主动接话由内核调度，插件只读状态/配置 |
+ * | `bot.pacing` | 回复节奏（内核级）：`{ config, stats(), submit, noteInbound }` —— 主动接话由内核调度，插件只读状态/配置 |
  * | `bot.prepareEventImages(ev)` | 命令专用：提取当前事件及被引消息图片，复用入站下载/缩放，返回临时路径；取图失败抛错，不拉群上文、不进模型 |
  * | `bot.currentTurn()` | 取本轮 TurnContext：工具执行时按 **DSH 会话 id** 认线（认不出再按参数 target），**绝不跨线兜底**；拿不到返回 null，请自己报错让模型重试 |
  * | `bot.onebot` | 只读适配器（`groupHistory / memberInfo / recall / fetchAvatar / friendList / msgById / getFile`）；**没有 raw send** |

@@ -568,50 +568,26 @@ export async function apply(ctx, bundleConfig = {}) {
   // 媒体发送同样走 deliver.media（强制 caption 脱敏 + toWellFormedText + 留档）
   kernel.sendMedia = (target, cqBody, caption = '') => deliver.media(target, cqBody, caption)
 
-  // ── 内置出站钩子①：主动接话轮的硬约束（代码强制，不靠提示词）──
-  //   · 不 @、不引用：主动接话不指人、不挂"我在回你"的语义
-  //   · 不套长文卡片：群友随口接一句不该甩一张卡片（deliver 认 noForward 字段）
-  //   · 一轮发几条：拆条数目在控制台动态修改（`pluginConfig['persona-voice'].splitReplyMaxParts`），内核不再按固定条数拦
+  // ── 内置出站钩子：主动接话轮的硬约束（代码强制，不靠提示词）──
+  // 不替模型添加 @；不套长文卡片。模型明确给出的引用保留，不自动增删。
   deliver.onDecorate((out) => {
     const turnCtx = out.turnCtx ?? kernel.activeTurns.get(out.target) ?? null
     const kind = turnCtx?.wakeKind
-    // 主动接话 / 连续对话都是"它自己找的话"：默认不指人、不挂引用
     if (!turnCtx || !isAutonomousKind(kind)) return
     if (quietBlocksTurn(turnCtx)) {
       out.blocked = true
       out.blockReason = '主动消息处于免打扰时段'
       return
     }
-    // 例外：续聊开了「引用最后一条人类消息」时，只保留这一个引用目标（其余一律清掉）
-    const forceQuote = kind === 'continuation' ? (Number(turnCtx._forceReplyTo) || null) : null
-    if (out.ats?.length || (out.replyTo != null && out.replyTo !== forceQuote)) {
-      log.info(`[主动接话] 丢掉 @/引用（${out.target}）：主动接话不指人、不挂引用`)
+    if (out.ats?.length) {
+      log.info(`[主动接话] 丢掉 @（${out.target}）：主动接话不替模型点名`)
     }
     out.ats = []
-    out.replyTo = forceQuote
     out.noForward = true
     const maxChars = Number(pacing.config?.reply?.maxChars) || 120
     if (out.text.length > maxChars) {
       log.warn(`[主动接话] 超出建议字数 ${out.text.length}/${maxChars} 字（照发，不截断）`)
     }
-  })
-
-  // ── 内置出站钩子②：自动引用只认本轮上下文，不猜队首 ──
-  deliver.onDecorate((out) => {
-    // 只有模型经 send_message 发的回复才自动挂引用。命令 / 答应声 / 冷却 / 生图失败
-    // 这些出站没有自己的回合上下文，以前回退 activeTurns 会把引用挂到上一个人身上。
-    if (!out.autoQuote) return
-    const turnCtx = out.turnCtx ?? null
-    // 主动接话/续聊不挂引用（上一道钩子已清掉显式值，这里也不再补）
-    if (!turnCtx || turnCtx.wakeKind === 'proactive' || turnCtx.wakeKind === 'continuation') return
-    // 私聊不自动挂引用（2026-11-04 主人定：一对一不需要指代；模型显式传 reply_to 不受影响）
-    if (String(out.target || '').startsWith('private:')) return
-    if (out.noReply || out.replyTo != null || out.ats?.length) return
-    const need = Number(runtime.outbound?.quoteAfterMsgs ?? 3)
-    if (need <= 0) return
-    const arrivals = Number(state.get(out.target).arrivalSequence || 0) - Number(turnCtx.arrivalSequence || 0)
-    turnCtx.arrivedDuringTurn = arrivals
-    if (arrivals >= need && turnCtx.triggerMsgId != null) out.replyTo = turnCtx.triggerMsgId
   })
 
   // ── DSH 会话驱动（只保留 in-process） ──────────────────────────
@@ -692,14 +668,13 @@ export async function apply(ctx, bundleConfig = {}) {
     pluginId: 'kernel',
     description:
       '把一条文本消息发到 QQ（群或私聊）。这是给 QQ 用户回话的唯一正确方式：不要在正文里写要发的内容，直接调用本工具。'
-      + 'target 用会话开头提示里的 [QQ会话 <target>] 原样传入；引用默认不用你管（内核按回复期间群里插话数自动决定）；'
-      + '只在想引用更早的另一条时才传 reply_to（传 0 = 明确不要挂）；内容会被网关强制脱敏并限长。'
-      + '本轮提示里出现 `[表情:…]` 时，给本工具加 sticker 参数就能顺手带一张表情包（比单独调 send_sticker 省一步）。',
+      + 'target 用会话开头提示里的 [QQ会话 <target>] 原样传入；要引用消息时显式传 reply_to，不引用时省略或传 0；内容会被网关强制脱敏并限长。'
+      + '需要发送表情时，可在 sticker 参数里给出心情或关键词；不需要时省略。',
     parameters: {
       target: { type: 'string', required: true, description: '会话目标，形如 group:123456 或 private:123456' },
       text: { type: 'string', required: true, description: '要发送的纯文本内容' },
       reply_to: { type: 'integer', description: '要引用回复的消息 ID（可选，传 0 明确不挂）' },
-      sticker: { type: 'string', description: '顺手带一张表情包：心情/关键词（「无语」「夸人」）或 `#12` 点名；只有本轮提示里出现 [表情:…] 时才传（历史旧标记不算），不传 = 不发' },
+      sticker: { type: 'string', description: '可选；明确想配表情时填写心情/关键词（如「无语」「夸人」）或 `#12` 点名；不需要时省略' },
     },
     async execute(args = {}, exec = null) {
       // 有 DSH 会话时只认真实输入绑定；无会话的直接调用才允许 target/ALS。
@@ -707,26 +682,13 @@ export async function apply(ctx, bundleConfig = {}) {
       const r = await sendDedupe.send(turnCtx, args.target, args.text, () => deliver(args.target, args.text, {
         replyTo: args.reply_to,
         turnCtx,
-        autoQuote: true,
-        fromTool: true,
       }))
       const out = r.duplicate
         ? {
           ok: r.status !== 'partial', duplicate: true, target: r.target, message_id: r.messageId,
-          ...(r.batchLocked ? { split: true, status: r.status, parts: r.parts.map(({ index, status, messageId }) => ({ index, status, message_id: messageId })) } : {}),
-          note: r.batchLocked
-            ? '本轮拆条正文已发送，本次没有再发；不要改写、补发或撤回后重发正文，下一轮用户消息才能继续回复。'
-            : '这些内容本轮已经发送成功，本次没有再发；不要换措辞或拆句重发。',
+          note: '这些内容本轮已经发送成功，本次没有再发；避免重复发送。',
         }
         : { ok: r.status !== 'partial', target: r.target, message_id: r.messageId, mode: r.mode, redacted: r.hits }
-      if (!r.duplicate && r.split) {
-        out.split = true
-        out.status = r.status
-        out.parts = r.parts.map(({ index, status, messageId }) => ({ index, status, message_id: messageId }))
-        out.note = r.status === 'sent'
-          ? '正文已由内核拆条全部发送；本轮后续文字发送已关闭，不要换措辞重发。'
-          : '正文部分已发送，未确认部分不自动重试；本轮后续文字发送已关闭，不要重发整段。'
-      }
       // 表情包：正文发完后顺手带一张（插件通过 bot.shared.stickerSend 注册；没装/没开就如实说）
       const wantSticker = String(args.sticker ?? '').trim()
       if (wantSticker) {
@@ -1067,6 +1029,11 @@ export async function apply(ctx, bundleConfig = {}) {
       } catch (e) { log.warn(`拉取群上文失败: ${e.message}`) }
     }
     if (disposed || ev._scratch.resetSignal?.aborted) return
+    // 主动消息本身是触发语境，必须保留；即便历史服务漏掉这条消息，也追加真实原文。
+    const topic = ev._scratch.proactiveContext?.topic
+    if (topic && !ev.historyBlock.includes(topic)) {
+      ev.historyBlock = `${ev.historyBlock}${ev.historyBlock ? '\n' : ''}[群聊新消息]\n${topic}`
+    }
     // 2. 引用消息正文与被引图反查（供 buildPromptText 的 quoteText 与识图使用）
     await attachQuotedMessage(ev)
     // 2.5 合并转发：正文要在这一步再取一次（get_forward_msg）。
@@ -1477,10 +1444,8 @@ export async function apply(ctx, bundleConfig = {}) {
     }
     const turnCtx = ev.turnCtx = createTurnContext(ev)
     turnCtx.resetSignal = signal
-    turnCtx._forceReplyTo = ev._scratch.forceReplyTo
     // 连续对话的起点：只有"真人唤醒"才会登记链（pacing 内部还会再按 wake.kind 过滤一次）
     pacing.noteWake(ev)
-    turnCtx.quoteAfterMsgs = Number(runtime.outbound?.quoteAfterMsgs ?? 3)
     turnCtx._turnStarted = false
 
     let sessionId = ''
@@ -1563,6 +1528,7 @@ export async function apply(ctx, bundleConfig = {}) {
     const unabsorbed = []
     const task = state.serialize(chatKey, async () => {
       const ready = []
+      if (!hasWake && events.length === 1 && !resetSignal.aborted && !disposed) pacing.takeContinuation(events[0])
       for (const ev of events) {
         if (disposed || ev._scratch.resetSignal.aborted) return
         if (!ev._scratch.beforeTurnDone) await beforeTurn(ev)
@@ -1591,13 +1557,12 @@ export async function apply(ctx, bundleConfig = {}) {
     })
   }
 
-  // ── 主动接话：没入站也能起一轮候选（走正规管线语义，出站不 @ 不引用由 decorate 钩子硬挡） ──
-  const runProactiveTurn = async ({ chatKey, groupId, reason, humanMsgs, quoteTo, silenceMs, unanswered }) => {
+  // ── 主动接话：没入站也能起一轮候选 ──
+  const runProactiveTurn = async ({ chatKey, groupId, reason, silenceMs, unanswered }, topic) => {
     if (disposed || pacing.isQuietTime()) return
     const target = /^(group|private):(\d{1,12})$/.exec(String(chatKey || ''))
     if (!target) return
     const isGroup = target[1] === 'group'
-    const isContinuation = isGroup && reason === 'continuation'
     if (!isGroup && !privateProactiveAllowed(chatKey)) return
     const ev = createEvent({
       chatKey, isGroup, groupId: isGroup ? (groupId ?? target[2]) : null,
@@ -1606,7 +1571,7 @@ export async function apply(ctx, bundleConfig = {}) {
         isMaster: !isGroup && target[2] === String(kernel.adminQq) },
       text: '', time: Date.now(),
     })
-    ev.wake = { kind: isContinuation ? 'continuation' : 'proactive', reason }
+    ev.wake = { kind: 'proactive', reason }
     ev._scratch.silentFailure = true
     ev._scratch.resetSignal = state.get(chatKey).resetController.signal
     if (!isGroup) {
@@ -1616,7 +1581,7 @@ export async function apply(ctx, bundleConfig = {}) {
     }
     const checkCandidate = isGroup ? checkGroupProactive : checkPrivateProactive
     if (!await checkCandidate(ev)) return
-    ev._scratch.proactiveContext = { humanMsgs, silenceMs, unanswered }
+    ev._scratch.proactiveContext = { topic, silenceMs, unanswered }
     // 私聊候选准备期间仍允许真人进站，候选失效时由真人的回合接管。
     if (!isGroup) {
       await beforeTurn(ev)
@@ -1624,8 +1589,7 @@ export async function apply(ctx, bundleConfig = {}) {
       ev._scratch.beforeTurnDone = true
     }
     if (disposed || ev.stopped || ev._scratch.resetSignal.aborted || pacing.isQuietTime() || pacing.busy(chatKey)) return
-    if (isContinuation && quoteTo) ev._scratch.forceReplyTo = Number(quoteTo) || null
-    log.info(`[${isContinuation ? '连续对话' : '主动接话'}] ${chatKey} 候选入站（${isContinuation ? '续聊检查' : reason === 'silence' ? '冷场找话' : '话题合适'}）→ 交模型判断接不接`)
+    log.info(`[主动接话] ${chatKey} 候选入站（${reason === 'silence' ? '冷场找话' : '群聊新消息'}）→ 交模型判断接不接`)
     return prepareBatch([ev], () => ev)
   }
   pacing.start({
@@ -1663,7 +1627,6 @@ export async function apply(ctx, bundleConfig = {}) {
       if (ev) {
         const st = state.get(ev.chatKey)
         if (!ev._scratch?.notice) st.arrivalSequence = Number(st.arrivalSequence || 0) + 1
-        ev._scratch.arrivalSequence = Number(st.arrivalSequence || 0)
       }
     } catch (e) {
       log.warn(`事件归一失败: ${e.message}`)
@@ -1671,20 +1634,9 @@ export async function apply(ctx, bundleConfig = {}) {
     }
     if (!ev) return
 
-    // 同群"本轮期间又插了几条"——出站要靠它决定要不要自动挂引用。
-    // ⚠️ 只对真正的消息算：notice（入群/戳一戳…）没有 messageId，算进去会把未答复锚 +1、
-    //    让下一轮误挂引用，也会刷新"群活跃"时间干扰主动接话。
     const isNoticeEvent = Boolean(ev._scratch?.notice)
     if (!isNoticeEvent) {
       pacing.noteInbound(ev)
-      const active = kernel.activeTurns.get(ev.chatKey)
-      if (active && ev.messageId !== active.triggerMsgId) active.arrivedDuringTurn += 1
-      // 已 admission、还没 turn/start 的回合也要计数（它们还没被提升到 activeTurns）
-      for (const q of kernel.pendingTurns.values()) {
-        for (const t of q) {
-          if (String(t.chatKey) === String(ev.chatKey) && ev.messageId !== t.triggerMsgId) t.arrivedDuringTurn += 1
-        }
-      }
     }
 
     const st = state.get(ev.chatKey)
@@ -1710,14 +1662,6 @@ export async function apply(ctx, bundleConfig = {}) {
         if (ev.wake) {
           if (!ev.isGroup && ev.records?.length) ev._scratch.voiceJob = transcribePrivateVoice(ev)
           admission = pacing.submit(ev, runTurn, prepareBatch)
-          const { callAck, resetSignal } = ev._scratch
-          if (callAck) {
-            delete ev._scratch.callAck
-            // 等待槽或准入已登记。应答沿用当前事件的重置守卫，独立走出站。
-            void inboundEvent.run(ev, callAck).catch((e) => {
-              if (!disposed && !resetSignal.aborted) log.warn(`呼叫应答发送失败 (${ev.chatKey}): ${e.message}`)
-            })
-          }
         } else if (isNoticeEvent || !pacing.collect(ev)) {
           // 非唤醒消息的钩子也按封批顺序跑，收包回调不等前轮准入。
           void prepareBatch([ev], ([source]) => source).catch((e) => {

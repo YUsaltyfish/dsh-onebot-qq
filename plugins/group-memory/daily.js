@@ -218,8 +218,7 @@ export function applyOperations(doc, operations, sources, now, recentDays = 14) 
   return next
 }
 
-export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf, memoryDirOf, invalidateMemoryOf, maxBytesOf, mutedOf, random = Math.random }) {
-  const rng = random
+export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf, memoryDirOf, invalidateMemoryOf, maxBytesOf, mutedOf }) {
   const stateFile = () => path.join(dataDirOf(), 'state', 'group-memory-daily.json')
   let state, stateError = ''
   try {
@@ -367,10 +366,6 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
   /** 把一批互动切成小块：像人一样一段一段回忆，避免长上下文被一句总结带过。 */
   const CHUNK_ROWS = 60
   const CHUNK_CHARS = 8000
-  // 像人一样淡忘：3 天前的条目每天有一定概率被忘掉；约定不算（那是答应过的事）。
-  const FORGET_AFTER_DAYS = 3
-  const FORGET_DAILY_CHANCE = 0.25
-  const FORGET_MAX_CHANCE = 0.6
   function splitChunks(rows) {
     const chunks = []
     let cur = [], chars = 0
@@ -383,36 +378,12 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
     return chunks
   }
 
-  /** 随机遗忘：只对 stable/recent，超过 3 天后每天按概率忘掉；promises 永不遗忘。 */
-  function applyForgetting(doc, now, rng) {
-    const kept = [], forgotten = []
-    for (const e of doc.entries) {
-      const ageDays = (now - Date.parse(e.updatedAt || '')) / 86400000
-      const protectedEntry = e.section === 'promises'
-      if (!protectedEntry && Number.isFinite(ageDays) && ageDays > FORGET_AFTER_DAYS) {
-        const chance = Math.min(FORGET_MAX_CHANCE, FORGET_DAILY_CHANCE * (1 + (ageDays - FORGET_AFTER_DAYS) / 7))
-        if (rng() < chance) { forgotten.push(e); continue }
-      }
-      kept.push(e)
-    }
-    return { doc: { ...doc, entries: kept }, forgotten }
-  }
-
   /** 跑一个会话的全部待处理互动（逐块提交，成功一块推进一块）。 */
   async function handleChat(key, map, result) {
     const interactions = selectInteractions([...map.values()].sort((a, b) => a.ts - b.ts), key.startsWith('private:'))
     let initialRaw = rawOf(key)
     let initial = parseMemory(initialRaw)
     const seen0 = new Set([...(state.groups[key]?.seen || []), ...initial.processed])
-    const forgotten = applyForgetting(initial, Date.now(), rng)
-    if (forgotten.forgotten.length) {
-      initial = forgotten.doc
-      const nextRaw = renderMemory(initial)
-      commit(key, initialRaw, nextRaw)
-      initialRaw = nextRaw
-      result.forgotten = (result.forgotten || 0) + forgotten.forgotten.length
-      log.info?.(`[群记忆] 淡忘 ${forgotten.forgotten.length} 条旧记忆（${key}）`)
-    }
     const pending = interactions.filter((r) => Number(r.ts) >= state.baselineAt && !seen0.has(sourceId(r)))
     if (!pending.length) {
       const next = applyOperations(initial, [], new Set(), Date.now(), recentDays())
@@ -478,7 +449,7 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
 
   async function round(kind) {
     if (stateError) throw new Error(stateError)
-    const result = { ok: true, trigger: kind, groups: 0, updated: [], skipped: [], failed: [], pending: [], calls: 0, sampledOut: 0, deferred: 0, forgotten: 0 }
+    const result = { ok: true, trigger: kind, groups: 0, updated: [], skipped: [], failed: [], pending: [], calls: 0, sampledOut: 0, deferred: 0 }
     const blocked = new Set()
     for (const [key, group] of Object.entries(state.groups)) {
       const receipt = group?.pendingCommit
@@ -508,7 +479,7 @@ export function createDailyAccumulator({ bot, cfg = {}, log = console, dataDirOf
         result.failed.push({ gid: key, detail: String(e.message || e) })
       }
     }
-    result.message = `更新 ${result.updated.length} / 跳过 ${result.skipped.length} / 失败 ${result.failed.length} / 待处理 ${result.pending.length} / 淡忘 ${result.forgotten || 0}（${result.calls} 次独立调用）`
+    result.message = `更新 ${result.updated.length} / 跳过 ${result.skipped.length} / 失败 ${result.failed.length} / 待处理 ${result.pending.length}（${result.calls} 次独立调用）`
     if (stopped) return { ...result, cancelled: true }
     if (selected.length) state.cursor = selected.at(-1)[0]
     state.lastRunAt = Date.now(); state.lastResult = result; state.lastError = ''

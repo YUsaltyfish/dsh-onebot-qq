@@ -351,7 +351,7 @@ export default {
       const addressed = Boolean(ev.mentionedSelf) || stripUrls(original).length >= threshold
       if (cfg.continueWhenAddressed && addressed) {
         // URL 已由侧车解析成媒体，剥完仍有正文时更新 ev.text；若剥完为空（如"@本机 + 纯链接"），
-        // 保留原文本以免下游 gate-wake 看到空串误判成"纯@无正文"去发 callAck。
+        // 保留原文本，让模型看到用户发来的链接。
         if (stripped) ev.text = stripped
         log.info('[链接解析] 本条在跟本机器人说话 → 继续交给模型')
         return

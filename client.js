@@ -403,7 +403,7 @@ window.__ModuleLoader__.load({
 						}, p.name)),
 					]),
 					h('div', { style: S.msg, key: 'ph' },
-						`句池生效：poke ${lpN((lp.effective || {}).poke)} ｜ 答应 ${lpN((lp.effective || {}).callAck)} ｜ 图 ${lpN((lp.effective || {}).imageAck)}+${lpN((lp.effective || {}).imageBusy)}+${lpN((lp.effective || {}).imageFail)}`
+						`句池生效：poke ${lpN((lp.effective || {}).poke)} ｜ 图 ${lpN((lp.effective || {}).imageAck)}+${lpN((lp.effective || {}).imageBusy)}+${lpN((lp.effective || {}).imageFail)}`
 						+ `（人设池 ${Object.values(lp.persona || {}).reduce((a, b) => a + b, 0)} 句 → 缺的节继承底池）｜ 切完**下一条消息生效**，不用重置、不丢上下文`),
 				]),
 
@@ -767,8 +767,8 @@ window.__ModuleLoader__.load({
 			])
 		}
 
-		// ═══════════ 标签页③：主动接话（没人叫时偶尔接一句 + 回话风格；进阶项折叠）═══════════
-		// 群聊、私聊只用一套随机窗；语境权重等进阶项折叠。
+		// ═══════════ 标签页③：主动接话（没人叫时偶尔接一句）═══════════
+		// 群聊、私聊共用随机间隔。
 		function ReplyModeTab(props) {
 			const { schema, status, busy, run, call } = props
 			const { useState } = react
@@ -806,7 +806,7 @@ window.__ModuleLoader__.load({
 				h('div', { style: S.msg, key: 'note' },
 					'群聊、私聊共用「允许主动接话」总开关。群聊还要在「群聊」页勾选；'
 					+ '私聊只对下面的 QQ 名单生效，默认不主动找任何人。群聊、私聊共用一套随机间隔。'
-					+ '修改间隔或免打扰策略会重新安排一次，刷新页面不会重抽。下次时间只是最早机会，不保证发送。'),
+					+ '修改间隔或免打扰策略会重新安排一次，刷新页面不会重抽。下次时间只是最早机会，由模型判断是否接话。'),
 				h('div', { style: S.msg, key: 'ph' },
 					reply && reply.enabled
 						? `当前：主动接话已开启；正常 ${hours('minMs', 1)}–${hours('maxMs', 4)} 小时，未回复 ${hours('unansweredMinMs', 4)}–${hours('unansweredMaxMs', 10)} 小时，持续未回复退避上限 ${hours('maxBackoffMs', 24)} 小时。`
@@ -830,11 +830,11 @@ window.__ModuleLoader__.load({
 						open ? h('div', { key: 'body' }, sec.rows.map((c) => ctrlRow(c, props))) : null,
 					])
 				}),
-				// ═══ 进阶项：默认收起，点一下展开、再点收起 ═══
+				// ═══ 调度项：默认收起，点一下展开、再点收起 ═══
 				h('div', { style: S.row, key: 'adv' }, [
 					h('button', {
 						key: 'b', style: S.btn, disabled: busy,
-						title: '语境权重、机会窗口、拆条间隔等进阶项 —— 一般不用动',
+						title: '调整群聊冷场时长',
 						onClick: () => setShowAdv(!showAdv),
 					}, showAdv ? '▾ 高级（收起）' : '▸ 高级（展开）'),
 				]),

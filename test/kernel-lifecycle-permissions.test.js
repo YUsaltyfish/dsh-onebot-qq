@@ -50,8 +50,8 @@ test('建会话期间卸载：异步返回后不再提交 prompt', async () => {
   assert.equal(h.kernel.pendingTurns.size, 0)
 })
 
-test('建会话等待期间插话也计入本轮引用', async (t) => {
-  const h = await bootKernel({ config: { pacing: { merge: { enabled: false } }, outbound: { quoteAfterMsgs: 1 } } })
+test('建会话等待期间插话不改变回复的显式引用策略', async (t) => {
+  const h = await bootKernel({ config: { pacing: { merge: { enabled: false } } } })
   t.after(() => h.dispose())
   let resume
   const create = h.ctx.sessionController.create
@@ -67,9 +67,8 @@ test('建会话等待期间插话也计入本轮引用', async (t) => {
   const sid = h.ctx._prompts[0].sessionId
   startPrompt(h.ctx, h.ctx._prompts[0])
   assert.equal(h.kernel.state.get('group:20001').arrivalSequence, 2)
-  assert.equal(h.kernel.turnBySession.get(sid).arrivalSequence, 1)
   await h.ctx._registeredTools.get('mcp__qq__send_message').execute({ target: 'group:20001', text: '回复' }, { agent: { session: { id: sid } } })
-  assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=201\]/)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
 })
 
 test('封批准备异步等待期间卸载：恢复后不提交回合或重开等待槽', async () => {

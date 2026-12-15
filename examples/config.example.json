@@ -17,7 +17,6 @@
         "replyMaxLength": 3000,
         "longForwardThreshold": 400,
         "longForwardChunkSize": 800,
-        "quoteAfterMsgs": 3,
         "groupContextCount": 10
     },
     "archive": {
@@ -50,21 +49,8 @@
             },
             "privateChats": [],
             "topicWindowMs": 600000,
-            "topicMinMsgs": 3,
-            "sensitivity": 0.45,
             "maxChars": 140,
-            "groups": [],
-            "weights": {
-                "intercept": -1.2005,
-                "mentionBot": 1.5852,
-                "atOther": -1.1157,
-                "hasQuestion": 0.4807,
-                "placeholderOnly": -1.0281,
-                "selfRatio": 2.6525,
-                "recentCount": -0.0367,
-                "logSecondsSinceBot": 0.0571,
-                "pendingCount": 0.1012
-            }
+            "groups": []
         }
     },
     "credentials": {

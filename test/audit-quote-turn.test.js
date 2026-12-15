@@ -15,14 +15,12 @@ import { bootKernel, startPrompt, endPrompt, emitRaw, groupAtEvent, waitFor, ADM
 const quiet = { info() {}, debug() {}, warn() {}, error() {} }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-async function boot(t, { quoteAfterMsgs = 1 } = {}) {
+async function boot(t) {
   const h = await bootKernel({
     config: {
       pacing: { merge: { enabled: false } },
-      outbound: { quoteAfterMsgs },
       pluginConfig: {
         'link-parser': { enabled: false },
-        'persona-voice': { splitReplyEnabled: false, quoteEnforce: false },
         'gate-wake': { adminQq: ADMIN_QQ },
       },
     },
@@ -52,13 +50,13 @@ test('出站引用跟随真实 user/message：A 生成中 B/C 已提交，A 仍�
   // A 的回合真正开始 → 工具执行应认 A
   startPrompt(h.ctx, prompts[0])
   await send.execute({ target: `group:${GROUP_ID}`, text: 'reply-A' }, { agent: { session: { id: sid } } })
-  assert.ok(h.sent.at(-1).wire.includes('[CQ:reply,id=1001]'), `A 回复应引 A：${h.sent.at(-1).wire}`)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/, `默认不自动引用：${h.sent.at(-1).wire}`)
 
   // A 轮结束解除绑定，B 开始后回复引 B。
   endPrompt(h.ctx, prompts[0])
   startPrompt(h.ctx, prompts[1])
   await send.execute({ target: `group:${GROUP_ID}`, text: 'reply-B' }, { agent: { session: { id: sid } } })
-  assert.ok(h.sent.at(-1).wire.includes('[CQ:reply,id=1002]'), `B 回复应引 B：${h.sent.at(-1).wire}`)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/, `默认不自动引用：${h.sent.at(-1).wire}`)
 
   // B 轮结束；C 开始，先来一条 D 插话再回
   endPrompt(h.ctx, prompts[1])
@@ -66,7 +64,7 @@ test('出站引用跟随真实 user/message：A 生成中 B/C 已提交，A 仍�
   await emitRaw(h.kernel, groupAtEvent({ text: 'D', messageId: 1004, at: false }))
   await sleep(20)
   await send.execute({ target: `group:${GROUP_ID}`, text: 'reply-C' }, { agent: { session: { id: sid } } })
-  assert.ok(h.sent.at(-1).wire.includes('[CQ:reply,id=1003]'), `C 回复应引 C：${h.sent.at(-1).wire}`)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/, `默认不自动引用：${h.sent.at(-1).wire}`)
 
   // C 轮结束；之后普通命令/出站没有回合上下文 → 不许再挂旧引用
   endPrompt(h.ctx, prompts[2])
@@ -87,13 +85,13 @@ test('超过五轮排队及长回合：引用只认本轮，不被队列容量�
   startPrompt(h.ctx, h.ctx._prompts[0])
   t.mock.timers.tick(6 * 60000)
   await send.execute({ target: `group:${GROUP_ID}`, text: '长回合回复' }, { agent: { session: { id: sid } } })
-  assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=3001\]/)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
   assert.equal(h.kernel.turnBySession.get(sid).triggerMsgId, 3001)
   endPrompt(h.ctx, h.ctx._prompts[0])
   assert.equal(h.kernel.turnBySession.has(sid), false)
   startPrompt(h.ctx, h.ctx._prompts[1])
   await send.execute({ target: `group:${GROUP_ID}`, text: '下一轮回复' }, { agent: { session: { id: sid } } })
-  assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=3002\]/)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
 })
 
 test('准入失败后清理待启动回合，且不占用本线', async (t) => {
@@ -107,27 +105,30 @@ test('准入失败后清理待启动回合，且不占用本线', async (t) => {
   assert.equal(h.kernel.activeTurns.has(`group:${GROUP_ID}`), false)
 })
 
-for (const quoteAfterMsgs of [2, 0]) {
-  test(`出站按唤醒后的插话数应用自动引用门槛 ${quoteAfterMsgs}`, async (t) => {
-    const h = await boot(t, { quoteAfterMsgs })
-    const target = `group:${GROUP_ID}`
-    await emitRaw(h.kernel, groupAtEvent({ text: '唤醒', messageId: 2101 }))
-    const req = h.ctx._prompts[0]
-    startPrompt(h.ctx, req)
-    const send = h.ctx._registeredTools.get('mcp__qq__send_message')
-    const exec = { agent: { session: { id: req.sessionId } } }
+test('插话和模型生成回合都不会让内核自动添加引用', async (t) => {
+  const h = await boot(t)
+  const target = `group:${GROUP_ID}`
+  await emitRaw(h.kernel, groupAtEvent({ text: '唤醒', messageId: 2101 }))
+  const req = h.ctx._prompts[0]
+  startPrompt(h.ctx, req)
+  const send = h.ctx._registeredTools.get('mcp__qq__send_message')
+  const exec = { agent: { session: { id: req.sessionId } } }
 
-    await emitRaw(h.kernel, groupAtEvent({ text: '第一次插话', messageId: 2102, at: false }))
-    await send.execute({ target, text: '第一句回复' }, exec)
-    assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
+  await emitRaw(h.kernel, groupAtEvent({ text: '第一次插话', messageId: 2102, at: false }))
+  await emitRaw(h.kernel, groupAtEvent({ text: '第二次插话', messageId: 2103, at: false }))
+  await send.execute({ target, text: '明确不自动引用' }, exec)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
+  endPrompt(h.ctx, req)
+})
 
-    await emitRaw(h.kernel, groupAtEvent({ text: '第二次插话', messageId: 2103, at: false }))
-    await send.execute({ target, text: '第二句回复' }, exec)
-    if (quoteAfterMsgs === 0) assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
-    else assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=2101\]/)
-    endPrompt(h.ctx, req)
-  })
-}
+test('模型显式指定 reply_to 时保留引用，否则不自动猜引用目标', async (t) => {
+  const h = await boot(t)
+  const send = h.ctx._registeredTools.get('mcp__qq__send_message')
+  await send.execute({ target: `group:${GROUP_ID}`, text: '明确引用', reply_to: 1234 })
+  assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=1234\]/)
+  await send.execute({ target: `group:${GROUP_ID}`, text: '明确不引用', reply_to: 0 })
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
+})
 
 test('真实输入按 requestId 非 FIFO 选轮：先 C 再 A/B，各自引用不串位', async (t) => {
   const h = await boot(t)
@@ -141,7 +142,7 @@ test('真实输入按 requestId 非 FIFO 选轮：先 C 再 A/B，各自引用�
     startPrompt(h.ctx, req)
     assert.equal(h.kernel.turnBySession.get(sid).triggerMsgId, 9001 + index)
     await send.execute({ target: `group:${GROUP_ID}`, text: `实际轮 ${index}` }, { agent: { session: { id: sid } } })
-    assert.match(h.sent.at(-1).wire, new RegExp(`\\[CQ:reply,id=${9001 + index}\\]`))
+    assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
     endPrompt(h.ctx, req)
   }
   assert.equal(h.kernel.pendingTurns.has(sid), false)
@@ -172,13 +173,13 @@ test('取消排队中的 B 后，C 和 D 仍按真实输入绑定', async (t) =>
   endPrompt(h.ctx, a)
   startPrompt(h.ctx, c, { turn: 42 })
   await send.execute({ target, text: '实际回复 C' }, exec)
-  assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=6003\]/)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
   assert.equal(h.kernel.turnBySession.get(sid).triggerMsgId, 6003)
   endPrompt(h.ctx, c)
   startPrompt(h.ctx, d, { turn: 43 })
   await emitRaw(h.kernel, groupAtEvent({ text: 'D 后插话', messageId: 6005, at: false }))
   await send.execute({ target, text: '实际回复 D' }, exec)
-  assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=6004\]/)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
   endPrompt(h.ctx, d)
   assert.equal(h.kernel.pendingTurns.has(sid), false)
 })
@@ -205,7 +206,7 @@ for (const source of [{ kind: 'user', rpcId: 'GUI-unrelated-request' }, { kind: 
     h.ctx.emit('session/event', { id: sid }, { type: 'turn/end', data: { turn: 81, reason: 'completed' } })
     startPrompt(h.ctx, req, { turn: 82 })
     await send.execute({ target, text: 'QQ 正常回复' }, { agent: { session: { id: sid } } })
-    assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=7001\]/)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
     endPrompt(h.ctx, req)
   })
 }
@@ -221,7 +222,7 @@ test('真实 turn 坐标隔离结束事件：迟到的旧 end 不清除新轮', 
   endPrompt(h.ctx, a)
   assert.equal(h.kernel.turnBySession.get(sid).triggerMsgId, 8002, '旧 turn=91 end 不应清除 turn=92')
   await h.ctx._registeredTools.get('mcp__qq__send_message').execute({ target: `group:${GROUP_ID}`, text: 'B 回复' }, { agent: { session: { id: sid } } })
-  assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=8002\]/)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
   endPrompt(h.ctx, b)
   assert.equal(h.kernel.turnBySession.has(sid), false)
 })
@@ -244,14 +245,14 @@ test('Pipeline.run 的 terminal 不在 ALS 里跑（切断等待槽定时器/DSH
   assert.ok(ev.turnCtx, 'TurnContext 仍要挂到事件上供后续使用')
 })
 
-test('排队轮引用：工具执行时残留的旧 ALS 不能抢走本轮身份', async (t) => {
+test('排队轮不会继承旧 ALS 的引用，内核也不自动引用', async (t) => {
   const h = await boot(t)
   const send = h.ctx._registeredTools.get('mcp__qq__send_message')
   await emitRaw(h.kernel, groupAtEvent({ text: 'A', messageId: 4001 }))
   await waitFor(() => h.ctx._prompts.length >= 1, { label: 'A prompt' })
   const sid = h.ctx._prompts[0].sessionId
   startPrompt(h.ctx, h.ctx._prompts[0])
-  // 本轮期间群里又插了一句 → 满足自动引用阈值（arrivals ≥ 1）
+  // 本轮期间群里又插了一句。
   await emitRaw(h.kernel, groupAtEvent({ text: '插话', messageId: 4002, at: false }))
 
   // 模拟 DSH agent 循环里残留的"上一轮"上下文
@@ -263,17 +264,15 @@ test('排队轮引用：工具执行时残留的旧 ALS 不能抢走本轮身份
     { target: `group:${GROUP_ID}`, text: '回复' },
     { agent: { session: { id: sid } } },
   ))
-  assert.match(h.sent.at(-1).wire, /\[CQ:reply,id=4001\]/, `应引本轮 4001，实际：${h.sent.at(-1).wire}`)
+  assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/, `不得从旧 ALS 继承引用：${h.sent.at(-1).wire}`)
 })
 
 test('等待槽排队：连续多轮各自引用自己的唤醒，不串到第一轮', async (t) => {
   const h = await bootKernel({
     config: {
       pacing: { merge: { enabled: true, waitMs: 40 } },
-      outbound: { quoteAfterMsgs: 1 },
       pluginConfig: {
         'link-parser': { enabled: false },
-        'persona-voice': { splitReplyEnabled: false, quoteEnforce: false },
         'gate-wake': { adminQq: ADMIN_QQ },
       },
     },
@@ -284,17 +283,13 @@ test('等待槽排队：连续多轮各自引用自己的唤醒，不串到第�
     await emitRaw(h.kernel, groupAtEvent({ text, messageId: 5001 + i }))
   }
   await waitFor(() => h.ctx._prompts.length >= 3, { label: '三轮准入' })
-  // 三轮之后群里又来一句 → 每轮都比基线多出插话，满足自动引用阈值
+  // 三轮之后群里又来一句，不应改变引用策略。
   await emitRaw(h.kernel, groupAtEvent({ text: '插一句', messageId: 5004, at: false }))
   const sid = h.ctx._prompts[0].sessionId
   for (let i = 0; i < 3; i += 1) {
     startPrompt(h.ctx, h.ctx._prompts[i])
     await send.execute({ target: `group:${GROUP_ID}`, text: `回复${i}` }, { agent: { session: { id: sid } } })
-    assert.match(
-      h.sent.at(-1).wire,
-      new RegExp(`\\[CQ:reply,id=${5001 + i}\\]`),
-      `第 ${i + 1} 轮应引自己的唤醒，实际：${h.sent.at(-1).wire}`,
-    )
+    assert.doesNotMatch(h.sent.at(-1).wire, /\[CQ:reply/)
     endPrompt(h.ctx, h.ctx._prompts[i])
   }
 })

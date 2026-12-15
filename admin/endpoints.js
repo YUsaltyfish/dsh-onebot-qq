@@ -1400,9 +1400,9 @@ export function createAdminEndpoints({ kernel = {}, configPath = '', dataDir = '
   // ── action（动作按钮）────────────────────────────────────────
 
   const REPLY_PRESETS = {
-    quiet: { interval: { minMs: 14400000, maxMs: 28800000, unansweredMinMs: 28800000, unansweredMaxMs: 57600000, maxBackoffMs: 86400000 }, sensitivity: 0.75, maxChars: 100 },
-    semi: { interval: { minMs: 3600000, maxMs: 14400000, unansweredMinMs: 14400000, unansweredMaxMs: 36000000, maxBackoffMs: 86400000 }, sensitivity: 0.6, maxChars: 120 },
-    active: { interval: { minMs: 1800000, maxMs: 7200000, unansweredMinMs: 7200000, unansweredMaxMs: 21600000, maxBackoffMs: 86400000 }, sensitivity: 0.45, maxChars: 140 },
+    quiet: { interval: { minMs: 14400000, maxMs: 28800000, unansweredMinMs: 28800000, unansweredMaxMs: 57600000, maxBackoffMs: 86400000 }, maxChars: 100 },
+    semi: { interval: { minMs: 3600000, maxMs: 14400000, unansweredMinMs: 14400000, unansweredMaxMs: 36000000, maxBackoffMs: 86400000 }, maxChars: 120 },
+    active: { interval: { minMs: 1800000, maxMs: 7200000, unansweredMinMs: 7200000, unansweredMaxMs: 21600000, maxBackoffMs: 86400000 }, maxChars: 140 },
   }
   const REPLY_PRESET_NAMES = { quiet: '安静', semi: '适中', active: '活泼' }
 

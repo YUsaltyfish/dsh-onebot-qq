@@ -44,6 +44,9 @@ test('defaultConfig：v2 结构、adminQq=0、不含私有路径/真实号码', 
   assert.equal(cfg.onebot.wsUrl, 'ws://127.0.0.1:3001')
   assert.equal(cfg.onebot.httpUrl, 'http://127.0.0.1:3000')
   assert.equal(cfg.dsh.qqWorkspacePath, 'workspace', '工作区是相对 dataDir 的路径')
+  assert.equal(cfg.pacing.reply.sensitivity, undefined)
+  assert.equal(cfg.pacing.reply.weights, undefined)
+  assert.equal(cfg.pacing.reply.topicMinMsgs, undefined)
   assert.equal(cfg.dsh.sessionsFile, 'state/sessions.json')
   assert.equal(cfg.archive.dir, 'logs/qq_chat')
   assert.equal(cfg.toolPrefix, 'mcp__qq__')
@@ -64,6 +67,28 @@ test('defaultConfig：v2 结构、adminQq=0、不含私有路径/真实号码', 
   assert.deepEqual(bad, [], `默认配置不应含私有路径：${bad.join(', ')}`)
 })
 
+test('loadConfig：移除旧主动接话评分配置并保留调度参数', () => {
+  const dir = tmpDir('prune-proactive-score')
+  const raw = defaultConfig()
+  Object.assign(raw.pacing.reply, {
+    sensitivity: 0.9,
+    topicMinMsgs: 8,
+    weights: { intercept: 99 },
+    maxChars: 87,
+    silenceEnabled: false,
+    topicWindowMs: 420000,
+  })
+  const file = path.join(dir, 'config.json')
+  fs.writeFileSync(file, JSON.stringify(raw, null, 2))
+  const loaded = loadConfig({ dataDir: dir })
+  for (const key of ['sensitivity', 'topicMinMsgs', 'weights']) assert.equal(loaded.raw.pacing.reply[key], undefined)
+  assert.equal(loaded.raw.pacing.reply.maxChars, 87)
+  assert.equal(loaded.raw.pacing.reply.silenceEnabled, false)
+  assert.equal(loaded.raw.pacing.reply.topicWindowMs, 420000)
+  const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
+  for (const key of ['sensitivity', 'topicMinMsgs', 'weights']) assert.equal(onDisk.pacing.reply[key], undefined)
+})
+
 test('deepMerge：对象深合并、数组/标量整体覆盖', () => {
   const merged = deepMerge(
     { a: { b: 1, c: 2 }, list: [1, 2], s: 'x', keep: true },
@@ -79,6 +104,7 @@ test('migrateLegacyConfig：旧 bridge 段 → v2（字段名与单位换算）'
       sessionsFile: 'state/sessions.json',
       replyMaxLength: 2500,
       quoteAfterMsgs: 2,
+      quoteEnforce: true,
       longForward: { threshold: 500, chunkSize: 900 },
       groupKeywords: { '*': ['小助手'], 20001: ['机器人'] },
       ignoreGroups: [20002],
@@ -105,7 +131,7 @@ test('migrateLegacyConfig：旧 bridge 段 → v2（字段名与单位换算）'
   assert.equal(cfg.adminQq, 10001)
   assert.equal(cfg.dsh.sessionsFile, 'state/sessions.json')
   assert.equal(cfg.outbound.replyMaxLength, 2500)
-  assert.equal(cfg.outbound.quoteAfterMsgs, 2)
+  assert.equal(cfg.outbound.quoteAfterMsgs, undefined, '退役的自动引用门槛不迁入')
   assert.equal(cfg.outbound.longForwardThreshold, 500)
   assert.equal(cfg.outbound.longForwardChunkSize, 900)
   assert.equal(cfg.archive.dir, 'logs/qq_chat')
@@ -121,17 +147,13 @@ test('migrateLegacyConfig：旧 bridge 段 → v2（字段名与单位换算）'
   assert.equal(gw.groupAtRequired, false)
   assert.equal(gw.groupUserBlocklist, '20001:30001')
 
-  const pv = cfg.pluginConfig['persona-voice']
-  assert.equal(pv.splitReplyEnabled, false)
-  assert.equal(pv.splitReplyProbability, 30, '0.3 → 30%')
-  assert.equal(pv.splitReplyMinLen, 20)
-  assert.equal(pv.splitReplyDelayMs, 2, '毫秒 → 秒（1500ms → 2s）')
+  assert.equal(cfg.pluginConfig['persona-voice'], undefined, '退役的人设拆条 / 引用设置不迁入')
 
   const st = cfg.pluginConfig.stickers
   assert.equal(st.dir, 'qq-stickers')
   assert.equal(st.max, 100, 'maxItems → max')
-  assert.equal(st.offerCooldownMs, 30, '毫秒 → 秒')
-  assert.equal(st.offerPercent, 80, 'style.stickerProbability 默认 0.8 → 80%')
+  assert.equal(st.offerCooldownMs, undefined, '退役的自动表情冷却不迁入')
+  assert.equal(st.offerPercent, undefined, '退役的自动表情概率不迁入')
   assert.equal(cfg.pacing.reply.style, undefined, '旧 style 块已清掉')
 
   assert.equal(cfg.pluginConfig['group-memory'].dir, 'qq-memory')
@@ -156,44 +178,56 @@ test('migrateLegacyConfig：旧 bridge 段 → v2（字段名与单位换算）'
   assert.equal(cfg.unknownKey, undefined)
 })
 
-test('migrateStyleIntoPluginConfig：旧版 pacing.reply.style → 插件自有配置（单位换算、以 style 为准覆盖）', () => {
+test('migrateStyleIntoPluginConfig：旧版拆条 / 自动表情配置仅清除、不迁入', () => {
   const cfg = deepMerge(defaultConfig(), {
     adminQq: 10001,
     pacing: { reply: { style: { splitEnabled: false, splitProbability: 0.3, splitMinLen: 20, splitDelayMs: 1500, splitMaxParts: 2, stickerEnabled: false, stickerProbability: 0.8 } } },
-    pluginConfig: { stickers: { offerPercent: 55 } }, // 旧 fallback 陈旧值：以 style 为准覆盖
+    pluginConfig: { stickers: { offerPercent: 55 } }, // 未在此处运行 prune 时，未知字段保留
   })
   assert.equal(migrateStyleIntoPluginConfig(cfg), true)
-  const pv = cfg.pluginConfig['persona-voice']
-  assert.equal(pv.splitReplyEnabled, false)
-  assert.equal(pv.splitReplyProbability, 30, '0.3 → 30%')
-  assert.equal(pv.splitReplyMinLen, 20)
-  assert.equal(pv.splitReplyDelayMs, 2, '1500ms → 2s')
-  assert.equal(pv.splitReplyMaxParts, 2)
-  assert.equal(cfg.pluginConfig.stickers.offerPercent, 80, '以 style 为准覆盖旧 fallback 值')
-  assert.equal(cfg.pluginConfig.stickers.stickerEnabled, false)
+  assert.equal(cfg.pluginConfig['persona-voice'], undefined)
+  assert.equal(cfg.pluginConfig.stickers.offerPercent, 55, '保留不相关的未知/旧字段，后续由明确废弃键清理')
+  assert.equal(cfg.pluginConfig.stickers.stickerEnabled, undefined)
   assert.equal(cfg.pacing.reply.style, undefined, '旧块已删除')
   assert.equal(migrateStyleIntoPluginConfig(cfg), false, '没有 style 时不迁移')
 })
 
-test('loadConfig：磁盘上的旧 style 自动迁移并写回（无需手工改文件）', () => {
+test('loadConfig：旧 style / 插件设置自动清除且不迁入（无关配置保留）', () => {
   const dir = tmpDir('migrate-style')
   const raw = deepMerge(defaultConfig(), {
     adminQq: 10001,
     onebot: { wsUrl: 'ws://127.0.0.1:3001', httpUrl: 'http://127.0.0.1:3000' },
-    pacing: { reply: { style: { splitEnabled: true, splitProbability: 0.2, splitDelayMs: 3000, stickerProbability: 0.9 } } },
+    pacing: { reply: { style: { splitEnabled: true, splitProbability: 0.2, splitDelayMs: 3000, stickerProbability: 0.9 }, continuation: { bonus: 1.5, hourlyMax: 5, minGapMs: 300000, maxPerChain: 1, requireNewMessage: true, quoteLastHuman: true } } },
+    outbound: { quoteAfterMsgs: 9 },
+    pluginConfig: {
+      'persona-voice': { splitReplyEnabled: true, splitReplyProbability: 80, splitReplyMinLen: 4, splitReplyMaxChars: 80,
+        splitReplyDelayMs: 2, splitReplyMaxParts: 3, quoteEnforce: false, activePersona: 'KeepMe', futureField: 'keep' },
+      stickers: { stickerEnabled: true, offerPercent: 80, offerCooldownMs: 4, collect: true, futureField: 'keep' },
+    },
   })
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(raw, null, 4))
   const loaded = loadConfig({ dataDir: dir })
   assert.equal(loaded.runtime.pacing.reply.style, undefined, 'runtime 里没有旧 style')
-  assert.equal(loaded.runtime.pluginConfig['persona-voice'].splitReplyProbability, 20)
-  assert.equal(loaded.runtime.pluginConfig['persona-voice'].splitReplyDelayMs, 3, '3000ms → 3s')
-  assert.equal(loaded.runtime.pluginConfig.stickers.offerPercent, 90)
+  assert.equal(loaded.runtime.pluginConfig['persona-voice'].splitReplyEnabled, undefined)
+  assert.equal(loaded.runtime.pluginConfig['persona-voice'].quoteEnforce, undefined)
+  assert.equal(loaded.runtime.pluginConfig['persona-voice'].activePersona, 'KeepMe')
+  assert.equal(loaded.runtime.pluginConfig.stickers.offerPercent, undefined)
+  assert.equal(loaded.runtime.pluginConfig.stickers.stickerEnabled, undefined)
+  assert.equal(loaded.raw.outbound.quoteAfterMsgs, undefined)
+  assert.equal(loaded.raw.pacing.reply.continuation.quoteLastHuman, undefined)
+  for (const key of ['bonus', 'hourlyMax', 'minGapMs', 'maxPerChain', 'requireNewMessage']) assert.equal(loaded.raw.pacing.reply.continuation[key], undefined)
+  assert.equal(loaded.raw.pluginConfig['persona-voice'].activePersona, 'KeepMe')
+  assert.equal(loaded.raw.pluginConfig['persona-voice'].futureField, 'keep')
+  assert.equal(loaded.raw.pluginConfig.stickers.collect, true)
+  assert.equal(loaded.raw.pluginConfig.stickers.futureField, 'keep')
   const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'))
   assert.equal(onDisk.pacing.reply.style, undefined, '磁盘上的旧块也清掉了')
-  assert.equal(onDisk.pluginConfig['persona-voice'].splitReplyDelayMs, 3, '磁盘上已换算成面板单位')
+  assert.equal(onDisk.pluginConfig['persona-voice'].activePersona, 'KeepMe')
+  assert.equal(onDisk.pluginConfig['persona-voice'].splitReplyEnabled, undefined)
+  assert.equal(onDisk.pluginConfig.stickers.stickerEnabled, undefined)
 })
 
-test('控制台读配置：运行中恢复的旧 style 也会先在读取边界迁移（避免保存时覆盖用户改动）', () => {
+test('控制台读配置：已退役的旧 style 只清除，不恢复旧设置', () => {
   const dir = tmpDir('store-read')
   const file = path.join(dir, 'config.json')
   const raw = deepMerge(defaultConfig(), {
@@ -204,8 +238,8 @@ test('控制台读配置：运行中恢复的旧 style 也会先在读取边界�
   const store = createConfigStore({ configPath: file, dataDir: dir })
   const got = store.read()
   assert.equal(got.pacing.reply.style, undefined, '读取时已迁移')
-  assert.equal(got.pluginConfig['persona-voice'].splitReplyProbability, 40)
-  assert.equal(got.pluginConfig.stickers.offerPercent, 90)
+  assert.equal(got.pluginConfig['persona-voice'], undefined)
+  assert.equal(got.pluginConfig.stickers?.offerPercent, undefined)
 })
 
 test('isLegacyShape / validateConfig', () => {

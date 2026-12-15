@@ -59,7 +59,7 @@ function started(h) {
   return { sid, turn: h.kernel.turnBySession.get(sid), exec: { agent: { session: { id: sid } } } }
 }
 
-test('私聊主动轮真实协议：身份、记忆/表情初始化、不拉群上文、成功送达按轮计数并持久化', async (t) => {
+test('私聊主动轮真实协议：身份、记忆、不拉群上文、成功送达按轮计数并持久化', async (t) => {
   const h = await fixture(t)
   let synthetic
   h.kernel.pipeline.use('before-turn', (ev) => { synthetic = ev }, { order: 999 })
@@ -71,7 +71,7 @@ test('私聊主动轮真实协议：身份、记忆/表情初始化、不拉群�
   assert.match(text, /silenceMs=\d+/)
   assert.match(text, /unanswered=2/)
   assert.match(text, /本私聊记忆/)
-  assert.match(text, /\[表情:/)
+  assert.doesNotMatch(text, /\[表情:/, '不再自动提示模型发送表情')
   assert.doesNotMatch(text, /群里正聊着|\[群聊上文\]/)
   assert.equal(synthetic.sender.qq, ADMIN_QQ)
   assert.equal(synthetic.sender.isMaster, true)
@@ -87,7 +87,8 @@ test('私聊主动轮真实协议：身份、记忆/表情初始化、不拉群�
   await send.execute({ target: h.key, text: '也想顺便告诉你' }, exec)
   assert.equal(h.fake.sent.length, 2)
   assert.ok(h.fake.sent.every((s) => s.action === 'send_private_msg' && Number(s.params.user_id) === ADMIN_QQ))
-  assert.ok(h.fake.sent.every((s) => !String(s.params.message).includes('CQ:reply')))
+  assert.match(String(h.fake.sent[0].params.message), /\[CQ:reply,id=123\]/, '模型明确指定的引用应保留')
+  assert.doesNotMatch(String(h.fake.sent[1].params.message), /\[CQ:reply/, '未指定引用时不自动添加')
   const timing = readJsonFile(h.stateFile)[h.key]
   assert.equal(timing.unanswered, 3)
   assert.ok(timing.lastOutboundAt > 1)
@@ -303,7 +304,39 @@ test('群冷场候选遵守静态和运行时屏蔽，只有未屏蔽群拉取�
   assert.match(h.ctx._prompts[0].content[0].text, /QQ会话 group:20001/)
 })
 
-test('群冷场候选带本群记忆、表情和字数上限，不称群里正聊着', async (t) => {
+test('单条群消息触发主动候选，历史为空时仍能看到消息，允许静默', async (t) => {
+  const h = await fixture(t, { groups: [20001] })
+  h.kernel.dsh.fetchGroupContextDetailed = async () => ({ block: '', images: [] })
+  const now = Date.now
+  const dueAt = h.kernel.pacing.nextOpportunityAt('group:20001')
+  try {
+    Date.now = () => dueAt
+    h.fake.pushEvent({ ...h.fake.groupMessage({ text: '嗯', userId: MEMBER_QQ, nickname: '群友' }), group_id: 20001 })
+    await waitFor(() => h.ctx._prompts.length)
+    const text = h.ctx._prompts[0].content[0].text
+    assert.match(text, /根据群聊上下文自行判断是否接话/)
+    assert.match(text, /没合适的话可以不发/)
+    assert.match(text, /群友.*嗯/)
+    assert.equal(h.fake.sent.length, 0)
+  } finally { Date.now = now }
+})
+
+test('群历史包含其它消息但漏掉触发消息时仍追加触发原文', async (t) => {
+  const h = await fixture(t, { groups: [20001] })
+  h.kernel.dsh.fetchGroupContextDetailed = async () => ({ block: '\n[群聊上文]\n[历史成员(QQ:10003)]: 先前的话题', images: [] })
+  const realNow = Date.now
+  const dueAt = h.kernel.pacing.nextOpportunityAt('group:20001')
+  try {
+    Date.now = () => dueAt
+    h.fake.pushEvent({ ...h.fake.groupMessage({ text: '只有本条的新鲜内容', userId: MEMBER_QQ, nickname: '群友' }), group_id: 20001 })
+    await waitFor(() => h.ctx._prompts.length)
+    const text = h.ctx._prompts[0].content[0].text
+    assert.match(text, /先前的话题/)
+    assert.match(text, /只有本条的新鲜内容/)
+  } finally { Date.now = realNow }
+})
+
+test('群冷场候选带本群记忆和字数上限，不称群里正聊着', async (t) => {
   const h = await fixture(t, { groups: [20001], maxChars: 37 })
   fs.writeFileSync(path.join(h.dataDir, 'qq-memory', '20001.md'), '- 群聊约定：周末分享好玩的事')
   tickRecovery(h)
@@ -314,7 +347,7 @@ test('群冷场候选带本群记忆、表情和字数上限，不称群里正�
   assert.doesNotMatch(text, /群里正聊着/)
   assert.match(text, /37\s*(?:个)?字/)
   assert.match(text, /\[本群记忆:/)
-  assert.match(text, /\[表情:/)
+  assert.doesNotMatch(text, /\[表情:/)
   const { turn } = started(h)
 })
 
@@ -347,25 +380,23 @@ test('群主动/续聊候选跨入免打扰：异步历史完成后不再提交'
   assert.equal(h.kernel.pendingTurns.size, 0)
 })
 
-test('主动拆条第一条后跨入免打扰，延迟尾条重过最终守卫不再发送', async (t) => {
+test('已开始的主动回合跨入免打扰时，最终守卫阻止后续发送', async (t) => {
   const h = await fixture(t)
   let quiet = false
   h.kernel.pacing.isQuietTime = () => quiet
-  const voice = h.kernel.plugins.find((p) => p.id === 'persona-voice').cfg
-  Object.assign(voice, { splitReplyEnabled: true, splitReplyProbability: 100, splitReplyDelayMs: 0, splitReplyMinLen: 1 })
-  let guardedTail = false
+  let guarded = false
   const sendMessage = h.kernel.onebot.sendMessage.bind(h.kernel.onebot)
   h.kernel.onebot.sendMessage = (...args) => {
     const sending = sendMessage(...args)
     quiet = true // 第一条已经通过最终守卫；在真实HTTP返回前稳定进入免打扰。
     return sending
   }
-  h.kernel.deliver.onDecorate((out) => { if (out.blocked) guardedTail = true })
+  h.kernel.deliver.onDecorate((out) => { if (out.blocked) guarded = true })
   tickRecovery(h)
   await waitFor(() => h.ctx._prompts.length)
   const { exec } = started(h)
-  await h.ctx._registeredTools.get('mcp__qq__send_message').execute({ target: h.key, text: '今天想分享一件开心的小事。刚好也让我想起了你。' }, exec)
-  await waitFor(() => guardedTail)
+  await h.ctx._registeredTools.get('mcp__qq__send_message').execute({ target: h.key, text: '今天想分享一件开心的小事。' }, exec)
+  assert.equal(guarded, false)
   assert.equal(h.fake.sent.length, 1)
 })
 

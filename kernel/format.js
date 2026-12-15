@@ -141,56 +141,6 @@ export function splitLongText(text, opts = {}) {
 }
 
 /**
- * 拆条用：找"短开头 + 正话"的自然断点，找不到返回 null。
- * 只在首句够短（2~13 字、不含换行）且余下 ≥8 字时才拆 —— 绝不把一句话拦腰砍断。
- */
-/**
- * 把一段回复按**自然句末**切成 2~maxParts 条（拆条 = 连发几条短消息，像真人打字）。
- *
- * 纪律：只在句末标点（。！？!?…～~）或换行处切，**绝不把一句话从中间砍开**；
- * 单句 / 带 CQ 码 / 切完只剩一条 → 返回 null（调用方降级成单条发，话不能吞）。
- *
- * `maxParts` 之外的句子按"最短相邻两条合并"收拢，保证不出现一长串碎句。
- * @returns {string[]|null} 2..maxParts 段；无法安全拆 → null
- */
-export function splitBubbles(text, { maxParts = 3, minPartChars = 2 } = {}) {
-  const t = toWellFormedText(String(text ?? '')).trim()
-  if (!t || t.includes('[CQ:')) return null
-  const cap = Math.max(2, Math.min(6, Math.floor(Number(maxParts) || 3)))
-  // 句末标点留在前一句；换行也当硬断点
-  const raw = t.split(/(?<=[。！？!?…～~])|\n+/).map((x) => x.trim()).filter(Boolean)
-  if (raw.length < 2) return null
-  const parts = []
-  for (const seg of raw) {
-    // 过短碎片（"嗯"、孤零零的标点）并进前一条，别单独发一条
-    if (parts.length && seg.length < Math.max(1, Number(minPartChars) || 2)) parts[parts.length - 1] += seg
-    else parts.push(seg)
-  }
-  if (parts.length < 2) return null
-  while (parts.length > cap) {
-    let at = 0
-    let best = Infinity
-    for (let i = 0; i < parts.length - 1; i += 1) {
-      const len = parts[i].length + parts[i + 1].length
-      if (len < best) { best = len; at = i }
-    }
-    parts.splice(at, 2, parts[at] + parts[at + 1])
-  }
-  return parts.length >= 2 ? parts : null
-}
-
-/** 旧接口（只拆两条）：等价于 splitBubbles(text, { maxParts: 2 })。 */
-export function pickSplitPoint(text) {
-  const parts = splitBubbles(text, { maxParts: 2 })
-  if (!parts) return null
-  // 老语义还有两条长度约束：首条是短反应（≤13 字），第二条得说满 8 字
-  const [head, tail] = parts
-  if (!head || !tail || head.includes('\n')) return null
-  if (head.length > 13 || tail.length < 8) return null
-  return [head, tail]
-}
-
-/**
  * 群唤醒词表（文本行格式）→ `{ '*': [...], '<群号>': [...] }`。
  *
  * 行格式（控制台「群聊」页与实例配置共用这一种，别再搞第二套）：
@@ -601,7 +551,7 @@ export function buildPromptText(ev, opts = {}) {
     ? `[本条消息ID ${ev.messageId ?? '-'}]`
     : `[QQ会话 ${ev.chatKey}｜本条消息ID ${ev.messageId ?? '-'}]`
   const head = `[QQ线:要向对方发送文字时调用 send_message；主动候选可静默] ${chatTag} `
-  const { humanMsgs = 0, silenceMs = 0, unanswered = 0 } = ev._scratch?.proactiveContext ?? {}
+  const { silenceMs = 0, unanswered = 0 } = ev._scratch?.proactiveContext ?? {}
   const maxChars = Number(opts.proactiveMaxChars)
   const lengthHint = maxChars > 0 ? `单条尽量不超过 ${maxChars} 字。` : ''
   const canSkip = `${lengthHint}没合适的话可以不发。`
@@ -610,18 +560,18 @@ export function buildPromptText(ev, opts = {}) {
     : ev.wake?.kind === 'monitor' ? '[消息监测命中:以下是群友的真实消息,按对应规则提示处理] '
       : ev.wake?.kind === 'followup' ? '[接上条] '
       : ev.wake?.kind === 'proactive' ? (ev.isGroup
-        ? `[主动接话候选:${ev.wake.reason === 'silence' ? '群里安静一会儿了，可以起个话头或接上一个话题。' : '没人叫你，群里正聊着，可以自然接一句。'}${canSkip}] `
+        ? `[主动接话候选:${ev.wake.reason === 'silence' ? '群里安静一会儿了，可以起个话头或接上一个话题。' : '没人叫你，根据群聊上下文自行判断是否接话。'}${canSkip}] `
         : `[私聊主动候选:这是系统发起的联系机会，不是对方发言。不确定对方是否在线，也别催回复。`
           + `静默时长 silenceMs=${Math.max(0, Number(silenceMs) || 0)}，未获回应次数 unanswered=${Math.max(0, Number(unanswered) || 0)}。`
           + `未回不等于冷落，按人设和已有关系自然接续或另起话题。${canSkip}] `)
-        : ev.wake?.kind === 'continuation' ? `[续聊检查:你刚回过话，之后群里有 ${Number(humanMsgs) || 0} 条新消息。想补一句就自然接续。${canSkip}] `
+        : ev.wake?.kind === 'continuation' ? `[续聊候选:刚才叫你的群友又发了消息。判断这句是否在接着和你说话，若在和别人聊就静默。需要区分对象时可引用本条消息。${canSkip}] `
           : ev.wake?.kind === 'welcome' ? '[入群欢迎轮:这是系统的入群通知,不是群友发言;按下面提示发欢迎语] ' : ''
   // 群里必须带说话人+QQ：同名/近名的人靠号码才能分开（否则会把 A 说的话安到 B 头上）
   // 主动接话轮/入群欢迎轮的"触发"不是某个人发的消息 → 不挂说话人前缀，避免凭空出现一个空名字
   const speakerName = senderNameOf(ev.sender, ev.sender?.qq)
   const speakerQq = Number(ev.sender?.qq)
   const speakerTag = speakerQq > 0 ? `${speakerName}(QQ:${speakerQq})` : speakerName
-  const speaker = ev.isGroup && ev.wake?.kind !== 'proactive' && ev.wake?.kind !== 'continuation' && ev.wake?.kind !== 'welcome'
+  const speaker = ev.isGroup && ev.wake?.kind !== 'proactive' && ev.wake?.kind !== 'welcome'
     ? `[${speakerTag}]: ` : ''
   const quote = opts.quoteText ? `\n\n[引用]\n${opts.quoteText}` : ''
   const fileHint = opts.fileHint ? `\n${opts.fileHint}` : ''

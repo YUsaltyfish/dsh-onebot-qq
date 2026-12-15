@@ -48,7 +48,7 @@ export function createConfigStore({ kernel = null, configPath = '', dataDir = ''
 
   /**
    * 读**磁盘上的原样配置**（v2 raw）；文件还没建时退回 kernel.raw / loadConfig 的默认结构。
-   * 读出来先做与启动同一笔迁移（旧 `pacing.reply.style` → 插件配置）：
+    * 读出来先做与启动同一笔清理（删除已退役的旧 `pacing.reply.style`）：
    * 这样即使运行中有人恢复了旧备份/手改了旧键，控制台写入也不会被保存时的迁移覆盖。
    */
   function read() {

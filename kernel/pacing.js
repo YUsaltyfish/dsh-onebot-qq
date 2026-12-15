@@ -6,13 +6,12 @@
  *     所有消息并入并刷新计时）、群聊排队（唤醒各自成轮，窗口内非唤醒消息并入当前轮）。
  *     非唤醒消息只并入当前打开的槽，永远不单独成轮；机器人正在回答时唤醒直接排队。
  *   · 主动接话：没人叫也偶尔接一句。一次"机会"= 最多一轮模型调用；
- *     到点后等一个**合适的时机**（按语境打分），拿不到就放弃这一次，绝不硬凑。
- *     命中后发一条**候选入站**给模型，由模型自己判断接不接（不调发送工具 = 不接）。
+ *     到点后等下一条未唤醒消息，或在群冷场时发起一轮；是否回复只由模型按上下文判断。
  *
  * 纪律：
  *   · 本模块**不发消息**（出站只有 deliver，由内核那一侧负责），也不碰 prompt。
  *   · 参数全部来自实例配置的 `pacing.reply` / `pacing.merge`（控制台可改，热生效）。
- *   · 主动接话轮 `wake.kind='proactive'`，出站强制不 @ 不引用（内核 decorate 钩子硬挡）。
+ *   · 主动接话轮 `wake.kind='proactive'`，不代模型 @ 用户；模型明确指定的引用按原样发送。
  *   · **默认不启用主动接话**（配置里 `pacing.reply.enabled` 默认 false）：不启用时不装调度定时器、
  *     也不起念；只有显式开启后才 start/apply 起来。
  *
@@ -24,7 +23,6 @@
 const HOUR = 3600000
 const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0))
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d)
-const log1p = (v) => Math.log1p(Math.max(0, Number(v) || 0))
 
 /** 主动接话默认参数：配置缺键时用它（与 config-store v2 的默认配置对齐，改默认值只改这里） */
 export const REPLY_DEFAULTS = {
@@ -32,35 +30,14 @@ export const REPLY_DEFAULTS = {
   interval: { minMs: 3600000, maxMs: 14400000, unansweredMinMs: 14400000,
     unansweredMaxMs: 36000000, maxBackoffMs: 86400000 },
   silenceEnabled: true,      // 冷场找话：关 = 只在群里有新消息时才可能接话（不定时找话）
-  topicWindowMs: 600000,     // 机会窗口：到点后再等多久的合适时机（10 分钟）
-  topicMinMsgs: 3,           // 窗口内至少几条消息才按"话题"挑时机（防单条消息就接）
-  sensitivity: 0.45,         // 语境敏感度 0~1（越高越挑"值得接"的时机）
+  topicWindowMs: 600000,     // 群聊进入冷场找话前需安静多久（10 分钟）
   maxChars: 140,             // 主动接话建议字数（写入提示；超长只记日志，不截断）
   groups: [],                // 允许主动接话的群号（数组或 {"群号": true} 对象都认）
   quietHours: { enabled: true, start: '23:00', end: '08:00', timeZone: 'Asia/Shanghai' },
   privateChats: [],          // 允许主动问候的 QQ 数字数组；与群共用 enabled 总闸
-  // 连续对话（2026-10-27）：被真人叫过、且它回过话之后，等一会儿把这期间的新消息塞回模型再判一次。
-  // 只暴露 enabled / delayMs / bonus 三个到控制台；其余是防"自己转"的内部闸门（改这里就够了）。
   continuation: {
     enabled: false,          // 总开关（默认关；跟主动接话一起受 pacing.reply.enabled 总闸管）
-    delayMs: 120000,         // 回完话后等多久再检查（默认 2 分钟）
-    bonus: 1.5,              // 复用主动接话 9 个权重的"情境加分"（直接加到 logit 上）
-    hourlyMax: 5,            // 每群每小时最多续几次（内部闸门）
-    minGapMs: 300000,        // 两次续聊最小间隔（5 分钟，内部闸门）
-    maxPerChain: 1,          // 一次唤醒最多检查几次（1 = 补一次就收手，防自转）
-    requireNewMessage: true, // 它回完之后必须有人类新消息才检查（关掉容易变成自问自答）
-    quoteLastHuman: false,   // 续聊是否引用最后一条人类消息（默认不引用）
-  },
-  weights: {                 // 语境权重（MaiBot 日志拟合值；一般不用动，改「语境敏感度」就够了）
-    intercept: -1.2005,
-    mentionBot: 1.5852,
-    atOther: -1.1157,
-    hasQuestion: 0.4807,
-    placeholderOnly: -1.0281,
-    selfRatio: 2.6525,
-    recentCount: -0.0367,
-    logSecondsSinceBot: 0.0571,
-    pendingCount: 0.1012,
+    delayMs: 120000,         // 同人续聊有效期（默认 2 分钟）
   },
 }
 
@@ -92,27 +69,6 @@ function mergedLine(ev) {
   if (!text && !hasImg) return ''
   const body = text || '[图片]'
   return `${senderTag(ev)}: ${body}${hasImg && text ? ' [图片]' : ''}`
-}
-
-/** 兴趣分：把一条群消息按权重算成 0~1 的"值得接吗"（纯函数，自检直接用） */
-export function scoreFeatures(f = {}, weights = REPLY_DEFAULTS.weights) {
-  const w = { ...REPLY_DEFAULTS.weights, ...(weights || {}) }
-  const logit = num(w.intercept, -1.2)
-    + num(w.mentionBot, 0) * (f.mentionBot ? 1 : 0)
-    + num(w.atOther, 0) * (f.atOther ? 1 : 0)
-    + num(w.hasQuestion, 0) * (f.hasQuestion ? 1 : 0)
-    + num(w.placeholderOnly, 0) * (f.placeholderOnly ? 1 : 0)
-    + num(w.selfRatio, 0) * clamp01(f.selfRatio)
-    + num(w.recentCount, 0) * Math.max(0, num(f.recentCount, 0))
-    + num(w.logSecondsSinceBot, 0) * log1p(f.secondsSinceBot)
-    + num(w.pendingCount, 0) * Math.max(0, num(f.pendingCount, 0))
-  const p = 1 / (1 + Math.exp(-logit))
-  return { score: p, logit }
-}
-
-/** 语境敏感度 → 触发门槛：0% = 0.15（几乎来什么接什么）；50% = 0.50；100% = 0.85（很挑） */
-export function thresholdForSensitivity(sensitivity) {
-  return Math.max(0, Math.min(0.95, 0.15 + 0.7 * clamp01(sensitivity)))
 }
 
 /** Pure shared quiet-hours check. Invalid configuration falls back to safe defaults.
@@ -169,7 +125,6 @@ export function quietHoursStatus(config = {}, now = Date.now()) {
 function normalize(rawPacing) {
   const p = rawPacing && typeof rawPacing === 'object' ? rawPacing : {}
   const r = p.reply && typeof p.reply === 'object' ? p.reply : {}
-  const weights = r.weights && typeof r.weights === 'object' ? r.weights : {}
   const groups = {}
   if (Array.isArray(r.groups)) {
     for (const g of r.groups) if (String(g || '').trim()) groups[String(g).trim()] = true
@@ -180,8 +135,7 @@ function normalize(rawPacing) {
   return {
     reply: {
       ...REPLY_DEFAULTS,
-      ...Object.fromEntries(Object.entries(r).filter(([k]) => !['weights', 'groups', 'privatePolicy', 'hourlyMax', 'minGapMs', 'coldSilenceMs'].includes(k))),
-      weights: { ...REPLY_DEFAULTS.weights, ...weights },
+      ...Object.fromEntries(Object.entries(r).filter(([k]) => !['groups', 'weights', 'privatePolicy', 'hourlyMax', 'minGapMs', 'coldSilenceMs', 'topicMinMsgs', 'sensitivity'].includes(k))),
       continuation: { ...REPLY_DEFAULTS.continuation, ...(r.continuation && typeof r.continuation === 'object' ? r.continuation : {}) },
       groups,
       quietHours: { ...REPLY_DEFAULTS.quietHours, ...(r.quietHours && typeof r.quietHours === 'object' ? r.quietHours : {}) },
@@ -290,50 +244,13 @@ export function createPacing({ log = console, state, clock = null, random = Math
   // ── 合批 ────────────────────────────────────────────────────
   // 等待槽：chatKey → { evs: 待入站事件, at: 开槽时刻, timer, run }
   const slots = new Map()
-  const outbound = new Map() // chatKey → [ts…]（最近 20 条出站，算"自己发言占比"）
-
   // ── 主动接话 ────────────────────────────────────────────────
-  const rings = new Map()    // chatKey → [{ ts, text, mentionBot, atOther, hasQuestion, placeholderOnly, short }]
-  const opp = new Map()      // chatKey → { dueAt, windowUntil, fired, missed }
-  const fired = []           // 最近主动接话事件 [{ at, chatKey, gid, reason, score, sent }]
-  const MAX_RING = 60
-  const RING_TTL = 30 * 60000
-
-  function pushRing(map, key, ts, max = 20) {
-    const list = map.get(key) || []
-    list.push(ts)
-    while (list.length > max) list.shift()
-    map.set(key, list)
-  }
+  const opp = new Map()      // chatKey → { dueAt }
+  const fired = []           // 最近主动接话事件 [{ at, chatKey, gid, reason, sent }]
 
   /** 当前生效的群集合（Set<群号字符串>） */
   function allowedGroups() {
     return new Set(Object.keys(cfg.reply.groups || {}))
-  }
-
-  /** 写一条进"最近群消息环"（只收允许主动接话的群；自检也用它造样本） */
-  function remember(ev) {
-    const key = String(ev?.chatKey ?? '')
-    if (!key || !ev?.isGroup) return
-    const gid = String(ev.groupId ?? key.replace(/^group:/, ''))
-    if (!allowedGroups().has(gid)) return
-    const now = Number(ev.time) > 0 ? Number(ev.time) : nowMs()
-    const text = String(ev.text || '')
-    const list = rings.get(key) || []
-    list.push({
-      ts: now,
-      // 记下消息 id：「续聊时引用最后一条人类消息」（quoteLastHuman）要用它挂引用
-      id: ev.messageId ?? null,
-      text: text.slice(0, 200),
-      mentionBot: !!ev.mentionedSelf,
-      atOther: /@\d{4,}/.test(text),
-      hasQuestion: /[?？]/.test(text),
-      placeholderOnly: /^\s*\[(表情包|图片|语音|文件|卡片)/.test(text),
-      short: text.replace(/[\s\p{P}\p{S}]/gu, '').length < 4,
-    })
-    while (list.length > MAX_RING) list.shift()
-    while (list.length && now - list[0].ts > RING_TTL) list.shift()
-    rings.set(key, list)
   }
 
   /** 记录一条入站（内核在最前面调；必须在管线之前） */
@@ -351,10 +268,9 @@ export function createPacing({ log = console, state, clock = null, random = Math
       t.lastInboundAt = Math.max(t.lastInboundAt, ts)
       if (isPrivate(key) && ev.sender?.qq) { t.unanswered = 0; t.resetAt = ts; schedule(key, ts) }
     }
-    remember(ev)
   }
 
-  /** 记录一条出站（内核的 afterSend 调；用于"自己发言占比"） */
+  /** 记录一条出站（内核的 afterSend 调） */
   function seenTurn(token, objects, ids) {
     if (!token) return false
     const object = typeof token === 'object'
@@ -368,7 +284,6 @@ export function createPacing({ log = console, state, clock = null, random = Math
   function noteOutbound(target, turnToken = null) {
     const key = String(target ?? '')
     if (!key) return
-    pushRing(outbound, key, nowMs())
     if (!allowed(key) && !timings.has(key)) return
     const t = timingOf(key)
     t.lastOutboundAt = nowMs()
@@ -425,9 +340,8 @@ export function createPacing({ log = console, state, clock = null, random = Math
   }
 
   function setNext(key, nextAt, recovery = false) {
-    const o = opp.get(key) || { dueAt: null, windowUntil: 0, fired: 0, missed: 0 }
+    const o = opp.get(key) || {}
     o.dueAt = nextAt
-    o.windowUntil = 0
     opp.set(key, o)
     const timing = timingOf(key)
     timing.nextAt = nextAt
@@ -476,7 +390,7 @@ export function createPacing({ log = console, state, clock = null, random = Math
     if (!o) {
       const t = timingOf(chatKey)
       if (t.nextAt === null || t.nextAt > 0) {
-        o = { dueAt: t.nextAt, windowUntil: 0, fired: 0, missed: 0 }
+        o = { dueAt: t.nextAt }
         opp.set(chatKey, o)
       } else o = schedule(chatKey)
     }
@@ -485,43 +399,13 @@ export function createPacing({ log = console, state, clock = null, random = Math
     return o
   }
 
-  /** 从宿主事件/环算兴趣分（给自检与日志看；也供外部插件调用） */
-  function interestFor(ev = {}) {
-    const key = String(ev.chatKey ?? '')
-    const st = key ? state.get(key) : { lastSendAt: 0 }
-    const now = nowMs()
-    const list = (rings.get(key) || []).filter((m) => now - m.ts < 5 * 60000)
-    const recentOut = (outbound.get(key) || []).filter((t) => now - t < 5 * 60000)
-    const total = list.length + recentOut.length
-    const features = {
-      mentionBot: !!ev.mentionedSelf,
-      atOther: /@\d{4,}/.test(String(ev.text ?? '')),
-      hasQuestion: /[?？]/.test(String(ev.text ?? '')),
-      placeholderOnly: /^\s*\[(表情包|图片|语音|文件|卡片)/.test(String(ev.text ?? '')),
-      selfRatio: total > 0 ? recentOut.length / total : 0,
-      recentCount: list.length,
-      secondsSinceBot: (now - Number(st.lastSendAt || 0)) / 1000,
-      pendingCount: isBusy(key) ? 1 : 0,
-    }
-    return { ...scoreFeatures(features, cfg.reply.weights), features }
-  }
-
-  /** 到点后进入"窗口"；窗口过期 = 这次机会作废（宁可少说，不硬凑） */
-  function ensureWindow(chatKey, now) {
-    const o = oppOf(chatKey)
-    if (o.dueAt === null || now < o.dueAt) return null
-    if (!o.windowUntil) o.windowUntil = now + Math.max(60000, num(cfg.reply.topicWindowMs, 600000))
-    if (now > o.windowUntil) {
-      schedule(chatKey, now)
-      o.missed += 1
-      log.info(`[主动接话] ${chatKey} 本次没有合适时机，重新安排随机机会`)
-      return null
-    }
-    return o
+  function due(chatKey, now) {
+    const { dueAt } = oppOf(chatKey)
+    return dueAt !== null && now >= dueAt
   }
 
   /** 真正起一轮主动接话：先记账（防止模型/失败反复触发），再交给内核起回合 */
-  function fire(chatKey, gid, reason, score) {
+  function fire(chatKey, gid, reason, topic) {
     const o = oppOf(chatKey)
     const now = nowMs()
     if (deferQuietOpportunity(chatKey, o, now)) return
@@ -529,164 +413,87 @@ export function createPacing({ log = console, state, clock = null, random = Math
     const silenceMs = privateSilence(chatKey, now)
     const unanswered = timingOf(chatKey).unanswered
     schedule(chatKey, now)
-    o.fired += 1
     const payload = { chatKey, groupId: privateChat ? null : gid, isGroup: !privateChat,
-      userId: privateChat ? chatKey.slice(8) : null, reason, score, silenceMs, unanswered }
-    fired.push({ at: now, chatKey, gid: payload.groupId, ...payload, score: Number(score) || 0, sent: false })
+      userId: privateChat ? chatKey.slice(8) : null, reason, silenceMs, unanswered }
+    fired.push({ at: now, ...payload, sent: false })
     while (fired.length > 30) fired.shift()
-    log.info(`[主动接话] ${chatKey} 起念（${reason === 'silence' ? '冷场找话' : '话题合适'}，兴趣分 ${(Number(score) * 100).toFixed(0)}%）`)
+    log.info(`[主动接话] ${chatKey} 起候选（${reason === 'silence' ? '冷场找话' : '群聊新消息'}，交模型判断）`)
     if (typeof onProactiveTurn !== 'function') return
     const signal = state.get(chatKey).resetController?.signal
     Promise.resolve()
       .then(() => {
         if (signal?.aborted) return
         if (isQuietTime()) { deferQuietOpportunity(chatKey, o, nowMs()); return }
-        return onProactiveTurn(payload)
+        return onProactiveTurn(payload, topic)
       })
       .catch((e) => log.error(`[主动接话] 起回合失败 ${chatKey}: ${e.stack || e.message}`))
   }
 
   /**
-   * 一条**没唤醒机器人**的群消息进来后：看看要不要把它捡成"接话时机"。
+   * 一条**没唤醒机器人**的群消息进来后：共享随机机会到期时，交给模型判断是否接话。
    * 内核在管线跑完后调（有 wake 的消息不进来，避免被叫时同时主动插话）。
    */
   function consider(ev) {
     if (!proactiveEnabled()) return
-    if (!ev?.isGroup) return
+    if (!ev?.isGroup || ev.wake || ev.stopped || ev.notice || ev._scratch?.notice) return
     const key = String(ev.chatKey ?? '')
     if (!key) return
     const gid = String(ev.groupId ?? key.replace(/^group:/, ''))
     if (!allowedGroups().has(gid)) return
-    if (isQuietTime()) { oppOf(key); return }
+    const now = nowMs()
+    const o = oppOf(key)
+    if (isQuietTime()) { deferQuietOpportunity(key, o, now); return }
     if (busy(key)) return // 包括等待合批的唤醒，不能抢
     if (contPending(key)) return // 已经有续聊排队，别抢同一时刻
-    const now = nowMs()
-    const o = ensureWindow(key, now)
-    if (!o) return
-    const text = String(ev.text || '').trim()
-    // 窗口里至少得有几条消息才按"话题"挑时机：单条孤零零的消息不接（冷场路径另算）
-    const recent = (rings.get(key) || []).filter((m) => now - m.ts < Math.max(60000, num(cfg.reply.topicWindowMs, 600000) / 2))
-    if (recent.length < Math.max(1, num(cfg.reply.topicMinMsgs, 3))) return
-    const last = recent[recent.length - 1]
-    // 纯表情/图/太短的：不按话题接（分值也会很低，这里先挡一道省计算）
-    if (!text || last?.placeholderOnly || last?.short) return
-    const { score, logit } = interestFor(ev)
-    const threshold = thresholdForSensitivity(cfg.reply.sensitivity)
-    log.debug(`[主动接话] ${key} 兴趣分 ${(score * 100).toFixed(0)}% / 门槛 ${(threshold * 100).toFixed(0)}%（logit ${logit.toFixed(2)}）`)
-    if (score >= threshold) fire(key, gid, 'topic', score)
+    if (due(key, now)) fire(key, gid, 'topic', mergedLine(ev))
   }
 
-  /** 冷场找话是否开启（关 = 只由入站消息驱动「话题合适时接话」，不再定时找话）。 */
+  /** 关闭冷场找话后，只有群聊新消息能触发主动候选。 */
   const silenceOn = () => cfg.reply.silenceEnabled !== false
 
-  // ── 连续对话（2026-10-27）────────────────────────────────────
-  // 只做一件事：真人叫过它、它也回过话之后，隔一会儿把**这期间的新消息**塞回模型再判一次
-  // "要不要补一句"。判据不另起一套：续聊分 = sigmoid(主动接话那 9 个权重算出的 logit + bonus)。
-  // 防"自己转"：只由真人唤醒登记；合成轮（proactive/continuation/welcome）不登记；
-  //            一次链路默认只检查 1 次；且必须有人类新消息（requireNewMessage）。
-  const cont = new Map()      // chatKey → { gid, armedAt, lastReplyAt, dueAt, chain, lastFireAt }
-  const contFires = new Map() // chatKey → [ts…]（每群每小时续聊次数）
+  // 连续对话由真实新消息触发，不使用评分或定时回看。
+  const cont = new Map()
+  const windowMs = () => num(cfg.reply.continuation.delayMs, 120000)
 
-  /** 它上次回复之后，群里又有几条人类消息 */
-  function humanMsgsSince(chatKey, since) {
-    return (rings.get(chatKey) || []).filter((m) => m.ts > Number(since || 0))
-  }
-
-  /** 真人唤醒时登记一条"续聊链"（同一群再来一次就重置，不叠加） */
   function noteWake(ev) {
     const key = String(ev?.chatKey ?? '')
-    if (!key || !ev?.isGroup) return
-    if (!proactiveEnabled() || ev.notice || ev._scratch?.notice) return
-    const kind = String(ev?.wake?.kind ?? '')
-    if (!['at', 'quote', 'keyword', 'followup', 'monitor'].includes(kind)) return
+    if (!key || !ev?.isGroup || !proactiveEnabled() || ev.notice || ev._scratch?.notice) return
+    if (!['at', 'quote', 'keyword', 'followup', 'monitor'].includes(String(ev?.wake?.kind ?? ''))) return
     const gid = String(ev.groupId ?? key.replace(/^group:/, ''))
     if (!allowedGroups().has(gid)) return
     const t = timingOf(key)
     t.unanswered = 0
     t.resetAt = nowMs()
     schedule(key)
-    if (cfg.reply.continuation.enabled) cont.set(key, { gid, armedAt: nowMs(), lastReplyAt: 0, dueAt: 0, chain: 0, lastFireAt: 0 })
+    cont.delete(key)
+    if (cfg.reply.continuation.enabled && !isQuietTime() && Number(ev.sender?.qq) > 0) {
+      cont.set(key, { gid, qq: String(ev.sender.qq), trigger: ev.messageId, until: nowMs() + windowMs() })
+    }
   }
 
-  /** 它真的发出了一条回复 → 从这一刻开始计时（主动/续聊/欢迎轮不参与） */
   function noteReplySent(chatKey, turnCtx) {
-    const key = String(chatKey ?? '')
-    const c = cont.get(key)
-    if (!c) return
-    if (['proactive', 'continuation', 'welcome'].includes(String(turnCtx?.wakeKind ?? ''))) return
-    c.lastReplyAt = nowMs()
-    if (c.chain < num(cfg.reply.continuation.maxPerChain, 1)) {
-      c.dueAt = c.lastReplyAt + num(cfg.reply.continuation.delayMs, 120000)
-    }
-  }
-
-  /** 该群是否有待执行的续聊（主动接话两条路径要避让，别同一时刻说两句） */
-  function contPending(chatKey) {
     const c = cont.get(String(chatKey))
-    return Boolean(c && c.dueAt > 0)
+    if (c && c.trigger != null && c.trigger === turnCtx?.triggerMsgId && !isQuietTime()) c.until = nowMs() + windowMs()
   }
 
-  /** 到点检查：有人类新消息 + 续聊分够 → 起一轮；否则记日志、链结束 */
-  function tickContinuation(now) {
-    const cf = cfg.reply.continuation
-    if (!proactiveEnabled() || !cf.enabled) return
-    if (isQuietTime()) {
-      // A continuation is tied to a live human exchange, never a next-morning backlog.
-      cont.clear()
-      deferQuietOpportunities(now)
-      return
-    }
-    for (const [key, c] of [...cont]) {
-      if (now - c.armedAt > 10 * 60000) { cont.delete(key); continue } // 链活太久（唤醒 10 分钟后语境已变）
-      if (!c.dueAt || now < c.dueAt) continue
-      if (!allowedGroups().has(String(c.gid)) || busy(key)) continue
-      if (c.chain >= num(cf.maxPerChain, 1)) { cont.delete(key); continue }
-      const fires = (contFires.get(key) || []).filter((t) => now - t < HOUR)
-      contFires.set(key, fires)
-      if (fires.length >= num(cf.hourlyMax, 5)) { cont.delete(key); continue }
-      if (now - c.lastFireAt < num(cf.minGapMs, 300000)) continue
-      const humans = humanMsgsSince(key, c.lastReplyAt)
-      if (cf.requireNewMessage && humans.length === 0) {
-        log.info(`[连续对话] ${key} 没人接话 → 不检查（链结束）`)
-        cont.delete(key)
-        continue
-      }
-      const last = humans[humans.length - 1]
-      if (last && (last.placeholderOnly || last.short)) {
-        log.info(`[连续对话] ${key} 最后一条是媒体/太短 → 跳过`)
-        cont.delete(key)
-        continue
-      }
-      // 复用主动接话的权重：结构不变的 logit + 情境加分
-      const { logit } = interestFor({ chatKey: key, text: last?.text, mentionedSelf: last?.mentionBot })
-      const p = 1 / (1 + Math.exp(-(logit + num(cf.bonus, 1.5))))
-      const threshold = thresholdForSensitivity(cfg.reply.sensitivity)
-      if (p < threshold) {
-        log.info(`[连续对话] ${key} 续聊分 ${(p * 100).toFixed(0)}% < 门槛 ${(threshold * 100).toFixed(0)}% → 跳过`)
-        cont.delete(key)
-        continue
-      }
-      c.chain += 1
-      c.lastFireAt = now
-      fires.push(now)
-      // 「引用最后一条人类消息」：只有开关打开、且这条消息有 id 时才带
-      const quoteTo = cf.quoteLastHuman ? (last?.id ?? null) : null
-      log.info(`[连续对话] ${key} 起念（续聊分 ${(p * 100).toFixed(0)}%，新消息 ${humans.length} 条，第 ${c.chain}/${num(cf.maxPerChain, 1)} 次${quoteTo ? '，引用 ' + quoteTo : ''}）`)
-      if (typeof onProactiveTurn === 'function') {
-        const signal = state.get(key).resetController?.signal
-        Promise.resolve()
-          .then(() => {
-            if (signal?.aborted || isQuietTime()) return
-            return onProactiveTurn({ chatKey: key, groupId: c.gid, isGroup: true, userId: null,
-              silenceMs: Math.max(0, now - Number(state.get(key).lastInboundAt || 0)), unanswered: 0,
-              reason: 'continuation', score: p, humanMsgs: humans.length, quoteTo })
-          })
-          .catch((e) => log.error(`[连续对话] 起回合失败 ${key}: ${e.stack || e.message}`))
-      }
-      // 默认只检查一次：起过就结束；要再续必须等新的真人唤醒
-      if (c.chain >= num(cf.maxPerChain, 1)) cont.delete(key)
-      else c.dueAt = now + num(cf.delayMs, 120000)
-    }
+  function contPending(key) {
+    const c = cont.get(key)
+    return Boolean(c && nowMs() < c.until && !isQuietTime())
+  }
+
+  // 仅处理已过门禁、未被合批吸收的真实群消息。
+  function takeContinuation(ev) {
+    if (!ev.isGroup || ev.wake || ev.stopped || ev._scratch?.notice || ev.replyToId != null
+      || ev.stopReason !== 'gate-wake:not-woken' || /@(?:\d+|全体成员|all)/.test(ev.text || '')) return false
+    const key = String(ev.chatKey)
+    const c = cont.get(key)
+    if (!c || c.qq !== String(ev.sender?.qq) || c.trigger === ev.messageId || !contPending(key)) return false
+    c.trigger = ev.messageId
+    ev.wake = { kind: 'continuation', reason: 'continuation' }
+    ev.stopReason = null
+    ev._scratch.silentFailure = true
+    log.info(`[连续对话] ${key} 同一人补充消息，交给模型判断是否接话`)
+    return true
   }
 
   function spaceRecoveryTargets(now, dispatchedKey) {
@@ -726,29 +533,26 @@ export function createPacing({ log = console, state, clock = null, random = Math
       if (!privateChat && now - Number(state.get(key).lastInboundAt || 0)
         < Math.max(60000, num(cfg.reply.topicWindowMs, 600000))) continue
       if (busy(key) || contPending(key)) continue // 等待槽/续聊均先让路
-      const o = ensureWindow(key, now)
-      if (!o) continue
-      o.windowUntil = now // 立即用掉窗口，避免下个 tick 重复
+      if (!due(key, now)) continue
       const recovering = recoveryCandidates.has(key)
       if (recovering) {
         // 先把后续目标的最早时刻写入同一份状态，再消费当前机会。
         // 停机期间经过多个到期点时，也保持真实启动间隔至少一分钟。
         batchTimingChanges(() => {
           spaceRecoveryTargets(now, key)
-          fire(key, id, 'silence', 1)
+          fire(key, id, 'silence')
         })
         continue
       }
-      fire(key, id, 'silence', 1)
+      fire(key, id, 'silence')
     }
   }
 
-  /** 定时器入口：冷场找话（可选）+ 连续对话（可选） */
+  /** 冷场找话定时器 */
   function tick() {
     const now = nowMs()
     deferQuietOpportunities(now)
     if (silenceOn()) tickSilence(now)
-    tickContinuation(now)
   }
 
   /**
@@ -762,8 +566,7 @@ export function createPacing({ log = console, state, clock = null, random = Math
     timer = null
     if (!proactiveEnabled()) return null
     deferQuietOpportunities(nowMs())
-    // 冷场找话与连续对话都关掉时不需要定时器：接话机会只由入站消息触发（topic 路径）
-    if (!silenceOn() && !cfg.reply.continuation.enabled) return null
+    if (!silenceOn()) return null
     timer = setInterval(() => {
       try { tick() } catch (e) { log.error(`[主动接话] tick 异常: ${e.message}`) }
     }, 30000)
@@ -941,9 +744,6 @@ export function createPacing({ log = console, state, clock = null, random = Math
     for (const key of [...opp.keys()]) {
       if (!allowed(key)) { opp.delete(key); recoveryCandidates.delete(key); recoveryInitializedKeys.delete(key) }
     }
-    for (const key of [...rings.keys()]) {
-      if (!allow.has(key.replace(/^group:/, ''))) rings.delete(key)
-    }
     batchTimingChanges(() => {
       const now = nowMs()
       const targets = [...allowedGroups()].map((id) => `group:${id}`).concat(allowedPrivateIds().map((id) => `private:${id}`))
@@ -971,7 +771,7 @@ export function createPacing({ log = console, state, clock = null, random = Math
       deferQuietOpportunities(now)
     })
     // 开关热更新：开了就装调度，关了就连定时器一起停（不空跑）
-    const needsTimer = proactiveEnabled() && (silenceOn() || cfg.reply.continuation.enabled)
+    const needsTimer = proactiveEnabled() && silenceOn()
     if (needsTimer && !timer && onProactiveTurn) start()
     else if (!needsTimer && timer) { clearInterval(timer); timer = null }
     const r = cfg.reply
@@ -983,7 +783,7 @@ export function createPacing({ log = console, state, clock = null, random = Math
       log.info(`节奏：主动接话=${r.enabled ? '开' : '关'}`
         + `（随机${Math.round(r.interval.minMs / 60000)}–${Math.round(r.interval.maxMs / 60000)}分钟，`
         + (silenceOn() ? '到点可冷场接话' : '只在群里有新消息时接')
-        + `，敏感度${Math.round(clamp01(r.sensitivity) * 100)}%，群${Object.keys(r.groups).join('/') || '（无）'}）`
+        + `，群${Object.keys(r.groups).join('/') || '（无）'}）`
         + ` 合批=${cfg.merge.enabled ? `开（等 ${Math.round(num(cfg.merge.waitMs, 5000) / 1000)} 秒；私聊合并/群聊唤醒独立）` : '关'}`)
     } catch { /* 日志失败不影响配置生效 */ }
     return cfg
@@ -1017,7 +817,6 @@ export function createPacing({ log = console, state, clock = null, random = Math
         lastAt: last ? last.at : null,
         lastSent: last ? !!last.sent : null,
         lastReason: last ? last.reason : null,
-        lastScore: last ? last.score : null,
         nextAt: o && Number.isFinite(o.dueAt) ? o.dueAt : null,
       }
     })
@@ -1026,14 +825,9 @@ export function createPacing({ log = console, state, clock = null, random = Math
       enabled: proactiveEnabled(),
       quietHours: quietHoursStatus(cfg.reply.quietHours, now),
       interval: { ...cfg.reply.interval },
-      sensitivity: clamp01(cfg.reply.sensitivity),
-      threshold: thresholdForSensitivity(cfg.reply.sensitivity),
-      // 连续对话：只在控制台"最近状态"里显示待执行/本小时次数（UI 只暴露 3 个可调项）
       continuation: {
         enabled: cfg.reply.continuation.enabled === true,
-        threshold: thresholdForSensitivity(cfg.reply.sensitivity),
-        pending: [...cont.keys()].length,
-        firedThisHour: [...contFires.values()].reduce((n, list) => n + list.filter((t) => now - t < HOUR).length, 0),
+        pending: [...cont.keys()].filter(contPending).length,
       },
       groups,
       privateChats: allowedPrivateIds().map((userId) => {
@@ -1044,11 +838,11 @@ export function createPacing({ log = console, state, clock = null, random = Math
           userId, chatKey, unanswered: timing.unanswered,
           nextAt: timing.nextAt,
           silenceMs: privateSilence(chatKey, now), lastAt: last?.at ?? null, lastSent: last ? !!last.sent : null,
-          lastReason: last?.reason ?? null, lastScore: last?.score ?? null,
+          lastReason: last?.reason ?? null,
         }
       }),
       recent: fired.slice(-8).reverse().map((e) => ({
-        at: e.at, chatKey: e.chatKey, isGroup: e.isGroup, userId: e.userId, groupId: e.gid, reason: e.reason, sent: !!e.sent, score: e.score,
+        at: e.at, chatKey: e.chatKey, isGroup: e.isGroup, userId: e.userId, groupId: e.groupId, reason: e.reason, sent: !!e.sent,
       })),
     }
   }
@@ -1056,7 +850,7 @@ export function createPacing({ log = console, state, clock = null, random = Math
   return {
     apply, start, stop,
     noteInbound, noteOutbound,
-    noteWake, noteReplySent, // 连续对话的两个钩子（内核在唤醒/出站时调）
+    noteWake, noteReplySent, takeContinuation,
     markProactiveSent: markSent,
     submit, collect, flush,
     discard: (chatKey) => {
@@ -1066,7 +860,6 @@ export function createPacing({ log = console, state, clock = null, random = Math
     },
     busy,
     consider,
-    interestFor,
     proactiveEnabled, isQuietTime, allowedGroupIds, allowedPrivateIds, timingStateSnapshot,
     privateStateSnapshot: timingStateSnapshot, stats,
     nextOpportunityAt: (chatKey) => {

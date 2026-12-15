@@ -53,7 +53,7 @@ async function fixture(t, config = {}) {
   const h = await bootKernel({
     config: {
       pacing: { merge: { enabled: false }, reply: { enabled: false } },
-      pluginConfig: { 'gate-wake': { callAck: false }, stickers: { enabled: false }, 'group-memory': { accumulateEnabled: false } },
+      pluginConfig: { stickers: { enabled: false }, 'group-memory': { accumulateEnabled: false } },
       ...config,
     },
   })

@@ -169,7 +169,7 @@ test('WAKE-A @本机+正文 → wake=at，进模型且 prompt 带正文', async 
   assert.ok(prompt.content[0].text.includes('今天天气怎么样'))
 })
 
-test('WAKE-A2/B 纯 @ 无正文 → 罐头话秒回；等待期补的正文并进同一轮', async (t) => {
+test('WAKE-A2/B 纯 @ 无正文 → 不额外发送消息；等待期补的正文并进同一轮', async (t) => {
   const h = await boot(t, { config: { pacing: { merge: { enabled: true, waitMs: 200 } } } })
   await emitRaw(h.kernel, {
     post_type: 'message',
@@ -180,8 +180,7 @@ test('WAKE-A2/B 纯 @ 无正文 → 罐头话秒回；等待期补的正文并�
     sender: { user_id: MEMBER_QQ, nickname: '群友' },
     message: [{ type: 'at', data: { qq: '999999' } }],
   })
-  const ack = await waitFor(() => h.sent[0], { label: '独立的呼叫应答' })
-  assert.ok(ack.wire.includes('[CQ:reply,id=11]'), '应答引用呼叫消息')
+  assert.equal(h.sent.length, 0)
   assert.equal(h.ctx._prompts.length, 0, '等待期内还没进模型')
 
   await emitRaw(h.kernel, memberGroupEvent('今天天气怎么样', { id: 12, qq: MEMBER_QQ }))
@@ -196,125 +195,24 @@ for (const { label, kind, options } of [
   { label: '纯呼名', kind: 'keyword', options: { at: false, text: '小助手呀' } },
   { label: '纯引用', kind: 'quote', options: { at: false, replyTo: -30 } },
 ]) {
-  test(`WAKE-ACK ${label} 先开合批槽，慢应答不挡补发正文`, { timeout: 8000 }, async (t) => {
+  test(`${label} 正常唤醒并合批，不单独发固定应答`, { timeout: 8000 }, async (t) => {
     const h = await boot(t, {
       gate: { keywords: '*: 小助手' },
       config: { pacing: { merge: { enabled: true, waitMs: 60_000 } } },
     })
     const chatKey = `group:${GROUP_ID}`
-    const sending = Promise.withResolvers()
-    const release = Promise.withResolvers()
-    t.after(() => release.resolve())
     h.kernel.onebot.msgById = async () => ({
       sender: { user_id: h.kernel.onebot.selfId }, message: '本机器人的上一条消息',
     })
-    const send = h.kernel.onebot.sendMessage
-    h.kernel.onebot.sendMessage = async (target, wire) => {
-      sending.resolve({ target, wire, busy: h.kernel.pacing.busy(chatKey) })
-      await release.promise
-      return send(target, wire)
-    }
-
-    const call = emitRaw(h.kernel, groupAtEvent({ text: '', messageId: -31, userId: MEMBER_QQ, ...options }))
-    try {
-      const attempt = await sending.promise
-      assert.equal(attempt.target, chatKey)
-      assert.match(attempt.wire, /\[CQ:reply,id=-31\]/)
-      assert.equal(attempt.busy, true, '发送前已开等待槽')
-      assert.equal(h.tap.last().wake.kind, kind)
-      await call
-      await emitRaw(h.kernel, memberGroupEvent('补发的正文', { id: 32, qq: MEMBER_QQ }))
-      assert.equal(h.ctx._prompts.length, 0, '等待槽尚未封批')
-      await h.kernel.pacing.flush(chatKey)
-      assert.equal(h.sent.length, 0, '应答还在等协议端')
-      assert.equal(h.ctx._prompts.length, 1)
-      assert.match(h.ctx._prompts[0].content[0].text, /补发的正文/)
-    } finally {
-      release.resolve()
-      await call
-    }
-    await waitFor(() => h.sent.length === 1, { label: '独立应答发出' })
-  })
-}
-
-test('WAKE-ACK 发送失败只记日志，同群同一人从尝试开始去重 20 秒', { timeout: 8000 }, async (t) => {
-  const h = await boot(t)
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-  const sending = Promise.withResolvers()
-  const release = Promise.withResolvers()
-  t.after(() => release.resolve())
-  const attempts = []
-  const warned = Promise.withResolvers()
-  t.mock.method(h.kernel.log, 'warn', (text) => {
-    if (text.includes('呼叫应答发送失败')) warned.resolve(text)
-  })
-  const send = h.kernel.onebot.sendMessage
-  h.kernel.onebot.sendMessage = async (target, wire) => {
-    attempts.push({ target, wire })
-    if (attempts.length === 1) {
-      sending.resolve()
-      await release.promise
-      throw new Error('模拟协议端发送失败')
-    }
-    return send(target, wire)
-  }
-  const call = (id, { userId = MEMBER_QQ, groupId = GROUP_ID } = {}) => emitRaw(h.kernel, {
-    ...groupAtEvent({ text: '', messageId: id, userId }), group_id: groupId,
-  })
-
-  const first = call(41)
-  try {
-    await sending.promise
-    await first
-    await call(42)
-    assert.equal(attempts.length, 1, '应答仍在发送时也去重')
-    assert.equal(h.ctx._prompts.length, 2, '两次呼叫均准入')
-  } finally {
-    release.resolve()
-    await first
-  }
-  assert.match(await warned.promise, /模拟协议端发送失败/)
-  t.mock.timers.tick(19_999)
-  await call(43)
-  assert.equal(attempts.length, 1, '失败后也保留原去重窗口')
-  assert.equal(h.ctx._prompts.length, 3)
-  assert.equal(h.sent.length, 0, '发送失败没有额外回执')
-
-  await call(44, { userId: OTHER_QQ })
-  await call(45, { groupId: GROUP_ID + 1 })
-  t.mock.timers.tick(1)
-  await call(46)
-  assert.deepEqual(attempts.map(({ target, wire }) => [target, wire.match(/id=(\d+)/)?.[1]]), [
-    [`group:${GROUP_ID}`, '41'], [`group:${GROUP_ID}`, '44'], [`group:${GROUP_ID + 1}`, '45'], [`group:${GROUP_ID}`, '46'],
-  ])
-  assert.equal(h.ctx._prompts.length, 6)
-})
-
-for (const [label, stop] of [
-  ['重置', (h) => h.kernel.resetLine(`group:${GROUP_ID}`)],
-  ['卸载', (h) => h.dispose()],
-]) {
-  test(`WAKE-ACK 等待出站装饰时${label}，旧应答不发送`, { timeout: 8000 }, async (t) => {
-    const h = await boot(t, { config: { pacing: { merge: { enabled: true, waitMs: 60_000 } } } })
-    const entered = Promise.withResolvers()
-    const release = Promise.withResolvers()
-    t.after(() => release.resolve())
-    h.kernel.deliver.onDecorate(async (out) => {
-      if (out.replyTo !== 51) return
-      entered.resolve()
-      await release.promise
-    })
-    const call = emitRaw(h.kernel, groupAtEvent({ text: '', messageId: 51, userId: MEMBER_QQ }))
-    await entered.promise
-    try {
-      await stop(h)
-    } finally {
-      release.resolve()
-      await call
-    }
-    await new Promise((resolve) => setImmediate(resolve))
+    await emitRaw(h.kernel, groupAtEvent({ text: '', messageId: -31, userId: MEMBER_QQ, ...options }))
+    assert.equal(h.tap.last().wake.kind, kind)
+    assert.equal(h.kernel.pacing.busy(chatKey), true)
+    await emitRaw(h.kernel, memberGroupEvent('补发的正文', { id: 32, qq: MEMBER_QQ }))
+    assert.equal(h.ctx._prompts.length, 0, '等待槽尚未封批')
+    await h.kernel.pacing.flush(chatKey)
+    assert.equal(h.ctx._prompts.length, 1)
+    assert.match(h.ctx._prompts[0].content[0].text, /补发的正文/)
     assert.equal(h.sent.length, 0)
-    assert.equal(h.ctx._prompts.length, 0)
   })
 }
 
@@ -842,13 +740,13 @@ test('CMD-7b /history 上限 500：请求条数被夹到 500，默认仍是 50',
   assert.equal(asked[2], 52, '不能把问题里的数字当成条数')
 })
 
-test('send_message 的 sticker 参数：插件没装/没开 → 如实说被忽略；装了 → 走 shared 钩子发出', async (t) => {
+test('send_message 的 sticker 参数：显式调用仍走 shared 钩子发出', async (t) => {
   const h = await boot(t)
   const send = h.ctx._registeredTools.get('mcp__qq__send_message')
   h.kernel.dsh.sessions.set(`group:${GROUP_ID}`, 'sid-x')
   const r1 = await send.execute({ target: `group:${GROUP_ID}`, text: '正文一句', sticker: '无语' }, { agent: { session: { id: 'sid-x' } } })
   assert.equal(r1.ok, true)
-  // 默认 boot 里 stickers 插件在但库是空的：sticker 会说没挑到（不是静默吞掉参数）
+  // 默认 boot 里 stickers 插件在但库是空的：显式 sticker 参数应如实报没挑到。
   assert.equal(r1.sticker?.ok, false, '挑不到表情包时应如实报')
   assert.ok(String(r1.sticker?.reason || '').length > 0, '要给一句原因')
 
@@ -887,7 +785,7 @@ test('send_message 同回合幂等：同一条正文重复调用只真发一次�
   assert.equal(duplicateWithSticker.duplicate, true, '重复正文仍然被挡')
   assert.deepEqual(duplicateWithSticker.sticker, { ok: true }, '重复正文不应吞掉显式要求的表情')
   assert.deepEqual(stickerCalls, [{ target: chat, query: '#5' }])
-  assert.equal('stickerNote' in duplicateWithSticker, false, '不再重复提示模型追加表情')
+  assert.equal('stickerNote' in duplicateWithSticker, false, '不额外追加表情提示')
   assert.equal(h.sent.filter((s) => s.kind === 'msg').length, 1, '只真发一条正文')
 
   // 不同正文照常发
@@ -909,10 +807,8 @@ test('send_message 同回合幂等：同一条正文重复调用只真发一次�
   assert.equal(r6.duplicate, undefined)
 })
 
-test('send_message 去重集成：并发、自动拆条、撤回成功与失败', async (t) => {
-  const h = await boot(t, { config: { pluginConfig: {
-    'persona-voice': { splitReplyEnabled: true, splitReplyProbability: 100, splitReplyDelayMs: 0.01 },
-  } } })
+test('send_message 去重集成：并发、撤回成功与失败', async (t) => {
+  const h = await boot(t)
   const send = h.ctx._registeredTools.get('mcp__qq__send_message')
   const recall = h.ctx._registeredTools.get('mcp__qq__recall')
   const chat = `group:${GROUP_ID}`
@@ -920,8 +816,7 @@ test('send_message 去重集成：并发、自动拆条、撤回成功与失败'
   h.kernel.turnBySession.set('sid-dedupe-integration', { chatKey: chat })
   const exec = { agent: { session: { id: 'sid-dedupe-integration' } } }
   const first = '今天准备试做一盘饼干。'
-  const second = '烤箱需要提前预热十分钟。'
-  const text = first + second
+  const text = first + '烤箱需要提前预热十分钟。'
   const [r1, r2, r3] = await Promise.all([
     send.execute({ target: chat, text }, exec),
     send.execute({ target: chat, text }, exec),
@@ -929,22 +824,18 @@ test('send_message 去重集成：并发、自动拆条、撤回成功与失败'
   ])
   assert.equal(r2.duplicate, true)
   assert.equal(r3.duplicate, true)
-  await waitFor(() => h.sent.filter((s) => s.kind === 'msg').length === 2)
+  await waitFor(() => h.sent.filter((s) => s.kind === 'msg').length === 1)
   h.kernel.onebot.recall = async () => ({ ok: false, msg: 'denied' })
   await assert.rejects(recall.execute({ message_id: r1.message_id }, exec), /denied/)
   assert.equal((await send.execute({ target: chat, text }, exec)).duplicate, true)
   h.kernel.onebot.recall = async () => ({ ok: true })
   await recall.execute({ message_id: r1.message_id }, exec)
-  assert.equal((await send.execute({ target: chat, text: first }, exec)).duplicate, true, '撤回首条不解锁整批正文')
+  assert.equal((await send.execute({ target: chat, text: first }, exec)).duplicate, undefined, '成功撤回后允许更正对应正文')
   h.kernel.shared.stickerSend = async ({ target, query }) => ({ ok: true, target, query })
   const rewritten = await send.execute({ target: chat, text: '今天打算烤一盘饼干。预热烤箱十分钟。', sticker: '#8' }, exec)
-  assert.equal(rewritten.duplicate, true, '换措辞仍被批次限制拦下')
-  assert.deepEqual(rewritten.sticker, { ok: true, target: chat, query: '#8' }, '批次锁只限制正文')
-  assert.equal(r1.split, true)
-  assert.equal(r1.status, 'sent')
-  assert.equal(r1.parts.length, 2)
-  assert.ok(r1.parts.every((p) => p.status === 'sent' && p.message_id))
-  assert.equal(h.sent.filter((s) => s.kind === 'msg').length, 2)
+  assert.equal(rewritten.duplicate, undefined, '不同完整正文不被错误拦截')
+  assert.deepEqual(rewritten.sticker, { ok: true, target: chat, query: '#8' }, '显式表情与正文发送独立')
+  assert.equal(h.sent.filter((s) => s.kind === 'msg').length, 3)
   h.kernel.turnBySession.set('sid-dedupe-integration', { chatKey: chat })
   assert.equal((await send.execute({ target: chat, text: first }, exec)).duplicate, undefined, '下一轮正常发送')
 })

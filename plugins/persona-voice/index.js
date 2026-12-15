@@ -1,6 +1,6 @@
 /**
- * persona-voice — 网感子插件①：人设句池（bot.linesPool）+ 唤醒词（bot.readWakeWords）+ 出站拆条
- * + 引用门槛（quoteEnforce）+ 控制台状态源（bot.linesSource / bot.wakeSource）。
+ * persona-voice — 网感子插件①：人设句池（bot.linesPool）+ 唤醒词（bot.readWakeWords）
+ * + 控制台状态源（bot.linesSource / bot.wakeSource）。
  *
  * 为什么这些放一个插件：都"跟着人设走"——`personas/<名字>.lines.txt` / `.wake.txt` 由切人设机制
  * （软链或 copy 模式）投递到 qq-lines 工作区，本插件只按**解析结果**热读（mtime 变即重读），
@@ -20,7 +20,6 @@
  */
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { splitBubbles } from '../../kernel/format.js'
 import { stripBom } from '../../platform/atomic.js'
 import { activePersona as resolveActivePersona, personaSources } from '../../platform/persona-ref.js'
 
@@ -33,34 +32,23 @@ const DEFAULT_PERSONA_DIR = 'personas'
  */
 const SECTION_ALIAS = {
   戳一戳: 'poke', 戳: 'poke',
-  答应: 'callAck', 应答: 'callAck', 接话: 'callAck',
   在画了: 'imageAck', imagegenAck: 'imageAck',
   画不过来: 'imageBusy', imagegenBusy: 'imageBusy',
   画失败: 'imageFail', imagegenFail: 'imageFail',
 }
 
 /**
- * 第三级兜底（人设没有、共享底池也没有时用）。句池**永远不能为空**：
- * 「叫了它但没正文 → 答应一声」「被戳回一句」都从池里取话；池空 = 没声。
- * ⚠️ 事故：**纯呼名不参与关键词冷却**（它不回话、只开接续窗口）。若 callAck 池是空的，
- *    就会出现"呼名既不答应、又没被冷却记住" → 之后补正文也没人应，两头空。
+ * 人设和共享底池都缺少对应分节时使用内置句子。
  * 句末不带句号：聊天里挂句号显得生硬。
  */
 const LINES_FALLBACK = {
   poke: ['嗯？', '在', '怎么了？', '别戳', '有事说事'],
-  callAck: ['在', '嗯？', '怎么了？', '听着呢'],
   imageAck: ['在画了，稍等'],
   imageBusy: ['太频繁啦，等等再叫'],
   imageFail: ['画失败了…等会儿再试'],
 }
-/** 内置兜底覆盖的五节；linesSource.effective 也按它们 + 文件里出现的节来报 */
+/** 控制台统计内置分节和文件中出现的分节。 */
 const LINES_SECTIONS = Object.keys(LINES_FALLBACK)
-
-/**
- * 拆条只针对**聊天回复**：超过这个字数就交给内核按长文处理（套合并转发卡片 / 单条长消息）。
- * 默认 200，控制台可用 `splitReplyMaxChars` 覆盖（120 太紧，私聊正常的两三段话就被挡了）。
- */
-const SPLIT_MAX_CHARS_DEFAULT = 200
 
 /** 解析句池文本 → { 节名: [句子] }（纯函数）。
  *  · `## <节名>` 分节、`#` 注释、未知分节/节外内容忽略（别把说明当句子吃进去）
@@ -75,8 +63,12 @@ function parseLinesText(text) {
     if (!line) continue
     const m = /^#{2,}\s*([^\s#]+)\s*$/.exec(line)
     if (m) {
-      cur = SECTION_ALIAS[m[1]] || m[1]
       sawSection = true
+      if (['callAck', '答应', '应答', '接话'].includes(m[1])) {
+        cur = null // 忽略旧句池的呼名应答节，保留其它自定义节。
+        continue
+      }
+      cur = SECTION_ALIAS[m[1]] || m[1]
       pools[cur] = pools[cur] || []
       continue
     }
@@ -98,47 +90,23 @@ function parseLinesText(text) {
  *  · 时间：面板 1（秒）或存储 1000（ms）→ ms
  * 迁移期旧配置里的"分数 / 毫秒"原生值也走同一套。
  */
-const toRate = (v) => {
-  const n = Number(v)
-  return Number.isFinite(n) && n >= 1 ? Math.min(1, n / 100) : (Number.isFinite(n) && n > 0 ? n : 0)
-}
-const toMs = (v) => {
-  const n = Number(v)
-  return Number.isFinite(n) && n > 0 ? (n >= 1000 ? Math.round(n) : Math.round(n * 1000)) : 0
-}
 const countPools = (pools) => (pools
   ? Object.fromEntries(Object.entries(pools).map(([k, v]) => [k, v.length]))
   : null)
 
 export default {
   id: 'persona-voice',
-  title: '人设句池 / 拆条',
+  title: '人设',
   order: 40,
   configSchema: {
-    enabled: { type: 'bool', default: true, group: '人设与拆条', label: '人设句池 / 唤醒词 / 拆条', hint: '开：启用人设文件的句池（随机句）、唤醒词、拆条回话；关：只用 AGENTS 指令，不加载这些花样。' },
+    enabled: { type: 'bool', default: true, group: '人设', label: '人设句池 / 唤醒词', hint: '开：启用人设文件的句池（随机句）和唤醒词；关：只用 AGENTS 指令，不加载这些花样。' },
     personaDir: {
-      type: 'str', default: DEFAULT_PERSONA_DIR, group: '人设与拆条', label: '人设目录',
+      type: 'str', default: DEFAULT_PERSONA_DIR, group: '人设', label: '人设目录',
       hint: '相对路径由内核按数据目录解析；人设文件命名 `<名字>.md` / `.lines.txt` / `.wake.txt`',
     },
     activePersona: {
-      type: 'str', default: '', group: '人设与拆条', label: '当前人设',
+      type: 'str', default: '', group: '人设', label: '当前人设',
       hint: '留空 = 按 QQ 工作区的指针/软链自动解析；填写名字 = 钉死该人设，并同时切换投递文件（与总览页人设标签同一条事务，下一条消息生效）',
-    },
-    // 拆条：本插件自有的权威配置（控制台在本插件页「人设与拆条」里显示；
-    // 旧版存在 pacing.reply.style，启动时已自动迁到这里，见 kernel/config-store.js）。
-    splitReplyEnabled: { type: 'bool', default: true, group: '人设与拆条', label: '拆条（先短反应再补正话）', hint: '小概率把一条回复拆成两条发（先丢个短反应、隔一会儿补正话），治“每条一个路子”的机器感。' },
-    splitReplyProbability: { type: 'int', unit: '%', scale: 0.01, default: 50, min: 0, max: 100, step: 5, group: '人设与拆条', label: '拆条概率', hint: '每次回话拆条的概率（0 = 不拆）；太短的话不拆（见下面的「拆条最小长度」）。' },
-    splitReplyMinLen: { type: 'int', default: 12, min: 0, max: 200, group: '人设与拆条', label: '拆条最小长度', advanced: true, hint: '短于这个字数的回复不拆条（太短了拆成两条很怪）。' },
-    splitReplyMaxChars: { type: 'int', default: 200, min: 20, max: 600, step: 10, group: '人设与拆条', label: '拆条字数上限', advanced: true, hint: '整条回复超过这个字数就不拆（交给长文处理）；私聊正常长回复建议 200 左右。' },
-    splitReplyDelayMs: { type: 'int', unit: '秒', scale: 1000, default: 1, min: 0, max: 10, group: '人设与拆条', label: '拆条间隔', advanced: true, hint: '拆出来的第一条之后，每条隔多久发（拆成 3 条时是 1×间隔、2×间隔）；调大更像“打完一句再想一句”。' },
-    splitReplyMaxParts: {
-      type: 'int', default: 3, min: 2, max: 4, group: '人设与拆条', label: '最多拆几条', advanced: true,
-      hint: '一段回复最多拆成几条发（2~4）。只在句末标点/换行处拆，绝不拦腰砍句；\n'
-        + '句子不够就按实际句数发（2 条就够时不会硬凑）。拆出来的每条之间隔「拆条间隔」秒。',
-    },
-    quoteEnforce: {
-      type: 'bool', default: true, group: '人设与拆条', label: '不引用刚触发回复的那条消息',
-      hint: '人话：它回你时不会「引用」你刚说的那句（真人聊天不会这样）。\n开：模型引用刚触发回复的那条消息时自动去掉引用；例外：唤醒后群里又插了 ≥「引用门槛」条消息时，引用才有意义、会保留。\n关：模型想引用就引用，不拦。',
     },
   },
 
@@ -188,7 +156,6 @@ export default {
 
     /**
      * 取某节的一句。回落链：人设 .lines.txt 的节 → `_默认.lines.txt` 同名节 → 内置兜底。
-     * 绝不返回空（除节名拼错且没有内置兜底）—— 空池会让"答应声/回戳"直接哑掉。
      */
     function pick(section) {
       if (!enabledNow()) return '' // 插件热关 → 调用方（gate-wake/imagegen）回落各自内置兜底句
@@ -286,7 +253,7 @@ export default {
       }
     }
 
-    // ⚠️ 必须挂在 bot 上（不是任何插件私有）：gate-wake 的「答应声 / 回戳」和 imagegen 的
+    // ⚠️ 必须挂在 bot 上（不是任何插件私有）：gate-wake 的回戳和 imagegen 的
     //    「在画了 / 画失败」都要取同一份罐头话。各插件自己读文件 = 回落链与缓存各写一遍，迟早分叉。
     // 内核共享槽只有 `linesPool` / `readWakeWords` 两个访问器（kernel.shared）→ 状态源挂在它们身上，
     // 内核/控制台一处即可取到：`kernel.shared.linesPool.source()` / `kernel.shared.readWakeWords.source()`。
@@ -300,53 +267,5 @@ export default {
     log.info(`[网感] 句池: 人设 ${activePersona() || '(未解析, 只用底池)'} → ${personaLinesFile() || '—'}`
       + `｜底池 ${baseLinesFile()}｜唤醒词来源 ${wakeSource().from}`)
 
-    bot.onOutbound((out) => {
-      if (!enabledNow()) return
-      const cfg = cfgNow()
-      const tc = out.turnCtx || null
-
-      // ── ① 引用门槛：模型显式引用"刚触发本轮的那条"零信息量 ——
-      //      实测（线上群）指令拦不住：55 次里仍引用 47 次，且每次都是刚来的那条。
-      //      只有"唤醒之后、回复之前同群又插了 ≥ quoteAfterMsgs 条"才值得挂；没到门槛就抹掉。
-      //      引用**更早的其它消息**（用户点名要引用）保留不动；主动接话轮由内核出站钩子强制清（这里不碰）。
-      if (cfg.quoteEnforce !== false && tc && tc.wakeKind !== 'proactive' && out.replyTo != null
-        && Number(out.replyTo) === Number(tc.triggerMsgId)) {
-        const need = Number(tc.quoteAfterMsgs ?? 3) // 内核没往 turnCtx 带就按默认 3
-        const arrived = Number(tc.arrivedDuringTurn) || 0
-        if (arrived < need) {
-          log.info(`[引用门槛] 丢掉引用 ${out.replyTo}（${out.target}）：唤醒后群里插了 ${arrived} 条 < ${need}，引用零信息量`)
-          out.replyTo = null
-        }
-      }
-
-      // ── ② 拆条：小概率把一段回复按自然句拆成 2~N 条发（像真人连打几条） ──
-      // 只在 mode==='plain'（无 @ / 无引用 / 非卡片）时做：@ 与引用是挂在**单条**上的语义，拆开就散架。
-      const prob = toRate(cfg.splitReplyProbability)
-      if (cfg.splitReplyEnabled === false || prob <= 0) return
-      const minLen = Number(cfg.splitReplyMinLen) > 0 ? Number(cfg.splitReplyMinLen) : 12
-      const delayMs = toMs(cfg.splitReplyDelayMs)
-      const maxParts = Math.max(2, Math.min(4, Math.floor(Number(cfg.splitReplyMaxParts) || 3)))
-      const maxChars = Number(cfg.splitReplyMaxChars) > 0 ? Math.round(Number(cfg.splitReplyMaxChars)) : SPLIT_MAX_CHARS_DEFAULT
-      const text = String(out.text || '')
-      if (out.mode !== 'plain') return
-      // 只拆模型经 send_message 写的话（fromTool）：命令回执 / 答应声 / 系统提示 / 生图说明
-      // 这些"非对话正文"不该被拆 —— 拆了命令输出会变成两条，用户看不出哪条是结果（测试踩过）。
-      if (!out.fromTool) return
-      if ((out.ats && out.ats.length) || out.replyTo != null) return
-      // CQ 码（图 / 表情 / 合并转发）挂在**单条**上，拆成几条就是坏消息（sendMedia 也走 deliver）
-      if (text.includes('[CQ:')) return
-      if (text.length < minLen) return
-      if (text.length > maxChars) return // 超上限不拆：留给内核走卡片/长消息
-      if (Math.random() >= prob) return
-      // ⚠️ 拆条失败必须降级成单条发（**话不能吞**）：拆条只是"像真人"的锦上添花，
-      //    找不到自然断点（绝不把一句话拦腰砍）或算断点抛错 → 原样单条发，不许把正话弄丢。
-      let parts = null
-      try { parts = splitBubbles(text, { maxParts }) } catch (e) { log.warn(`[拆条] 找断点失败(降级单条): ${e.message}`) }
-      if (!parts || parts.length < 2) return
-      // 这里只规划；唯一出站口在首条成功后顺序发送并汇总本次结果。
-      out.text = parts[0]
-      out.splitPlan = { parts, delayMs }
-      log.info(`[拆条] ${out.target} → ${parts.map((x) => `「${x.slice(0, 20)}」`).join(' + ')}`)
-    })
   },
 }

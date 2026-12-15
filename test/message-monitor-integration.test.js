@@ -11,7 +11,7 @@ const rule = (overrides = {}) => ({ id: 'watch-news', name: '新闻提醒', enab
 async function fixture(t, { merge = false, gate = {}, rules = [rule()], proactive = false } = {}) {
   const h = await bootKernel({ config: {
     pacing: { merge: { enabled: merge, waitMs: 5000 }, reply: { enabled: proactive, groups: [20001], quietHours: { enabled: false } } },
-    pluginConfig: { 'gate-wake': { callAck: false, ...gate }, 'message-monitor': { enabled: true, rules }, 'group-memory': { accumulateEnabled: false }, stickers: { enabled: false } },
+    pluginConfig: { 'gate-wake': { ...gate }, 'message-monitor': { enabled: true, rules }, 'group-memory': { accumulateEnabled: false }, stickers: { enabled: false } },
   } })
   t.after(h.dispose)
   const api = createAdminEndpoints({ kernel: h.kernel, log })
@@ -24,7 +24,7 @@ test('monitor端点list/save经版本校验事务保存，普通配置变化不�
   const first = await h.api.handle('monitor', { op: 'list' })
   assert.equal(first.enabled, true)
   assert.deepEqual(first.rules, [rule()])
-  await h.api.handle('set', { key: 'outbound.quoteAfterMsgs', value: 4 })
+  await h.api.handle('set', { key: 'outbound.replyMaxLength', value: 4000 })
   const updated = [rule({ instruction: '更新后的指令' })]
   const saved = await h.api.handle('monitor', { op: 'save', rules: updated, expectedRevision: first.revision })
   assert.equal(saved.ok, true, saved.error)

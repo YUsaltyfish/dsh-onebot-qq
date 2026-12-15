@@ -20,7 +20,7 @@ function setup(local = '2026-11-06T22:00:00', reply = {}) {
     privateState: { 'private:12345': { baselineAt: now - 24 * HOUR, nextAt: now - HOUR } },
     onPrivateStateChange: (snapshot) => snapshots.push(snapshot) })
   const config = { enabled: true, groups: [54321], privateChats: [12345],
-    interval: { minMs: HOUR, maxMs: HOUR }, topicMinMsgs: 1, weights: { intercept: 100 }, ...reply }
+    interval: { minMs: HOUR, maxMs: HOUR }, ...reply }
   p.apply({ reply: config })
   p.start({ onProactiveTurn: (event) => calls.push(event) })
   p.stop()
@@ -92,7 +92,12 @@ test('overdue opportunity from a skipped night tick is not replayed at 08:00', a
 
 test('topic path stops at night even with silence disabled; regular submit still runs', async () => {
   const { p, set, event, calls, tick } = setup('2026-11-06T22:00:00', { silenceEnabled: false })
+  p.noteOutbound('group:54321', { wakeKind: 'at' })
+  set(new Date(p.nextOpportunityAt('group:54321') + 8 * HOUR).toISOString().slice(0, 19))
   p.consider(event())
+  await settle()
+  assert.equal(calls.length, 1, '新消息候选不受冷场找话开关限制')
+  calls.length = 0
   set('2026-11-06T23:30:00')
   p.noteInbound(event())
   p.consider(event())
@@ -111,7 +116,7 @@ test('topic path stops at night even with silence disabled; regular submit still
 
 test('continuation chain is discarded overnight; normal replies remain unaffected', async () => {
   const { p, set, tick, event, calls } = setup('2026-11-06T22:59:00', {
-    continuation: { enabled: true, delayMs: 120000, bonus: 100, minGapMs: 0 },
+    continuation: { enabled: true, delayMs: 120000 },
   })
   p.noteWake({ ...event(), wake: { kind: 'at' } })
   p.noteReplySent('group:54321', { wakeKind: 'at' })

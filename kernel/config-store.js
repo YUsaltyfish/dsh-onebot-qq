@@ -13,7 +13,7 @@
  *     "adminQq": 123456,                       // 必填（无默认）
  *     "onebot": { wsUrl, wsToken, httpUrl, httpToken },
  *     "dsh": { agentPreset, qqWorkspacePath, sessionsFile },
- *     "outbound": { replyMaxLength, longForwardThreshold, longForwardChunkSize, quoteAfterMsgs },
+ *     "outbound": { replyMaxLength, longForwardThreshold, longForwardChunkSize },
  *     "archive": { enabled, dir },
  *     "toolPrefix": "mcp__qq__",
  *     "plugins": { "<id>": false },            // 子插件总开关
@@ -61,7 +61,6 @@ export function defaultConfig() {
       replyMaxLength: 3000,
       longForwardThreshold: 400,
       longForwardChunkSize: 800,
-      quoteAfterMsgs: 3,
       groupContextCount: 10,
       // 群聊上文窗口里的真实图片是否随上文送模型（表情包不算）；默认关，按需开。
       groupContextImages: false,
@@ -83,34 +82,11 @@ export function defaultConfig() {
         interval: { ...REPLY_DEFAULTS.interval },
         silenceEnabled: true,     // 冷场找话（关掉 = 只在有群消息时接话）
         topicWindowMs: 600000,
-        topicMinMsgs: 3,
-        sensitivity: 0.45,
         maxChars: 140,
         groups: [],
         privateChats: [],
         quietHours: { ...REPLY_DEFAULTS.quietHours },
-        // 连续对话（只暴露 3 个可调项，其余是内部闸门；见 kernel/pacing.js 的同名默认值）
-        continuation: {
-          enabled: false,
-          delayMs: 120000,
-          bonus: 1.5,
-          hourlyMax: 5,
-          minGapMs: 300000,
-          maxPerChain: 1,
-          requireNewMessage: true,
-          quoteLastHuman: false,
-        },
-        weights: {
-          intercept: -1.2005,
-          mentionBot: 1.5852,
-          atOther: -1.1157,
-          hasQuestion: 0.4807,
-          placeholderOnly: -1.0281,
-          selfRatio: 2.6525,
-          recentCount: -0.0367,
-          logSecondsSinceBot: 0.0571,
-          pendingCount: 0.1012,
-        },
+        continuation: { ...REPLY_DEFAULTS.continuation },
       },
     },
     credentials: {
@@ -167,12 +143,11 @@ export function migrateLegacyConfig(old = {}) {
     if (Number(bridge.longForward.chunkSize) > 0) cfg.outbound.longForwardChunkSize = Number(bridge.longForward.chunkSize)
   }
   if (Number(bridge.replyMaxLength) > 0) cfg.outbound.replyMaxLength = Number(bridge.replyMaxLength)
-  if (Number(bridge.quoteAfterMsgs) >= 0) cfg.outbound.quoteAfterMsgs = Number(bridge.quoteAfterMsgs)
   if (Number(bridge.groupContextCount) >= 0) cfg.outbound.groupContextCount = Number(bridge.groupContextCount)
 
   // 门禁 / 唤醒
   const gw = {}
-  for (const k of ['ignoreGroups', 'groupUserBlocklist', 'groupUserAllowlist', 'allowedUsers', 'groupAtRequired', 'groupFollowUpMs', 'keywordCooldownMs', 'callAck', 'pokeBack']) {
+  for (const k of ['ignoreGroups', 'groupUserBlocklist', 'groupUserAllowlist', 'allowedUsers', 'groupAtRequired', 'groupFollowUpMs', 'keywordCooldownMs', 'pokeBack']) {
     if (bridge[k] !== undefined) gw[k] = bridge[k]
   }
   if (Array.isArray(bridge.groupKeywords)) gw.keywords = `*: ${bridge.groupKeywords.join(',')}`
@@ -184,21 +159,15 @@ export function migrateLegacyConfig(old = {}) {
   }
   if (Object.keys(gw).length) pluginConfig['gate-wake'] = gw
 
-  // 人设 / 句池 / 拆条（bridge.reply.style 的字段由结尾的 migrateStyleIntoPluginConfig 统一搬）
-  const pv = {}
-  if (bridge.quoteEnforce !== undefined) pv.quoteEnforce = Boolean(bridge.quoteEnforce)
-  if (Object.keys(pv).length) pluginConfig['persona-voice'] = pv
-
   // 表情包
   if (isPlainObject(bridge.stickers)) {
     const st = {}
     for (const [from, to] of [
       ['enabled', 'enabled'], ['tagging', 'tagging'], ['dir', 'dir'], ['skipGif', 'skipGif'],
-      ['maxItems', 'max'], ['offerCooldownMs', 'offerCooldownMs'], ['maxPerTurn', 'maxPerTurn'],
+      ['maxItems', 'max'], ['maxPerTurn', 'maxPerTurn'],
     ]) {
       if (bridge.stickers[from] !== undefined) st[to] = bridge.stickers[from]
     }
-    if (Number(bridge.stickers.offerCooldownMs) > 0) st.offerCooldownMs = Math.round(Number(bridge.stickers.offerCooldownMs) / 1000)
     if (Object.keys(st).length) pluginConfig.stickers = { ...(pluginConfig.stickers || {}), ...st }
   }
 
@@ -360,6 +329,28 @@ export function applyCredentialEnv(cfg, env = process.env) {
  * ⚠️ **只删这里列出的键**：其它未知键一律保留（用户手写注释、新版本才有、未来扩展）。
  */
 const OBSOLETE_CONFIG_KEYS = [
+  ['pluginConfig', 'gate-wake', 'callAck'],
+  // 群话题与连续对话均由模型判断，清理历史筛选参数。
+  ['pacing', 'reply', 'sensitivity'],
+  ['pacing', 'reply', 'weights'],
+  ['pacing', 'reply', 'topicMinMsgs'],
+  ['pacing', 'reply', 'continuation', 'bonus'],
+  ['pacing', 'reply', 'continuation', 'hourlyMax'],
+  ['pacing', 'reply', 'continuation', 'minGapMs'],
+  ['pacing', 'reply', 'continuation', 'maxPerChain'],
+  ['pacing', 'reply', 'continuation', 'requireNewMessage'],
+  ['pacing', 'reply', 'continuation', 'quoteLastHuman'],
+  ['outbound', 'quoteAfterMsgs'],
+  ['pluginConfig', 'persona-voice', 'quoteEnforce'],
+  ['pluginConfig', 'persona-voice', 'splitReplyEnabled'],
+  ['pluginConfig', 'persona-voice', 'splitReplyProbability'],
+  ['pluginConfig', 'persona-voice', 'splitReplyMinLen'],
+  ['pluginConfig', 'persona-voice', 'splitReplyMaxChars'],
+  ['pluginConfig', 'persona-voice', 'splitReplyDelayMs'],
+  ['pluginConfig', 'persona-voice', 'splitReplyMaxParts'],
+  ['pluginConfig', 'stickers', 'stickerEnabled'],
+  ['pluginConfig', 'stickers', 'offerPercent'],
+  ['pluginConfig', 'stickers', 'offerCooldownMs'],
   ['pacing', 'reply', 'hourlyMax'],
   ['pacing', 'reply', 'minGapMs'],
   ['pacing', 'reply', 'coldSilenceMs'],
@@ -369,17 +360,12 @@ const OBSOLETE_CONFIG_KEYS = [
   ['pacing', 'merge', 'activeGapMs'],
   ['pacing', 'merge', 'maxWaitMs'],
   ['pacing', 'merge', 'skipIfSlowMs'],
-  ['pacing', 'reply', 'style'], // 拆条/表情概率已迁到 pluginConfig（persona-voice / stickers）
+  ['pacing', 'reply', 'style'], // 拆条/表情概率已退役
   ['pluginConfig', 'gate-wake', 'groupFollowUpMs'],
 ]
 
 /**
- * 旧版把「拆条 / 表情概率」存在顶层 `pacing.reply.style`（本文件 v2 早期结构）。
- * 现在两项归各自插件所有：搬到 `pluginConfig['persona-voice'].splitReply*` 与
- * `pluginConfig.stickers.{offerPercent,stickerEnabled}`，搬完删除旧块。
- *
- * 旧版的权威值在 style 里，插件字段只是历史 fallback（可能是陈旧值），所以**以 style 为准覆盖**；
- * 单位按面板口径换算：概率 0~1 → %，间隔毫秒 → 秒。
+ * 旧版拆条 / 表情概率字段已退役；保留旧函数名作兼容入口，只删除旧 style 块，不再迁入插件。
  * 纯内存迁移，写盘由调用方决定（loadConfig / saveConfig 都会调）。
  *
  * @returns {boolean} 是否发生了迁移（用于触发落盘清理）
@@ -387,21 +373,6 @@ const OBSOLETE_CONFIG_KEYS = [
 export function migrateStyleIntoPluginConfig(cfg) {
   const reply = cfg?.pacing?.reply
   if (!isPlainObject(reply) || !Object.hasOwn(reply, 'style')) return false
-  const style = isPlainObject(reply.style) ? reply.style : {}
-  cfg.pluginConfig = isPlainObject(cfg.pluginConfig) ? cfg.pluginConfig : {}
-  const pv = isPlainObject(cfg.pluginConfig['persona-voice']) ? cfg.pluginConfig['persona-voice'] : {}
-  const st = isPlainObject(cfg.pluginConfig.stickers) ? cfg.pluginConfig.stickers : {}
-  // style 是旧版的**权威值**（插件字段只是历史 fallback/陈旧值），所以直接覆盖。
-  const put = (obj, key, value) => { obj[key] = value }
-  if (typeof style.splitEnabled === 'boolean') put(pv, 'splitReplyEnabled', style.splitEnabled)
-  if (Number(style.splitProbability) >= 0) put(pv, 'splitReplyProbability', Math.round(Number(style.splitProbability) * 100))
-  if (Number(style.splitMinLen) > 0) put(pv, 'splitReplyMinLen', Number(style.splitMinLen))
-  if (Number(style.splitDelayMs) >= 0) put(pv, 'splitReplyDelayMs', Math.round(Number(style.splitDelayMs) / 1000))
-  if (Number(style.splitMaxParts) >= 2) put(pv, 'splitReplyMaxParts', Math.min(4, Math.round(Number(style.splitMaxParts))))
-  if (typeof style.stickerEnabled === 'boolean') put(st, 'stickerEnabled', style.stickerEnabled)
-  if (Number(style.stickerProbability) >= 0) put(st, 'offerPercent', Math.round(Number(style.stickerProbability) * 100))
-  if (Object.keys(pv).length) cfg.pluginConfig['persona-voice'] = pv
-  if (Object.keys(st).length) cfg.pluginConfig.stickers = st
   delete reply.style
   return true
 }
@@ -473,7 +444,7 @@ export function loadConfig({ dataDir: configuredDataDir = '', configPath = '', e
   const merged = migrated ? migrateLegacyConfig(raw) : deepMerge(defaultConfig(), raw)
   merged.version = CONFIG_VERSION
   // 废弃键清理：内存里先剔掉，能写就顺手写回（备份 bak-prune），下次启动文件也干净
-  // 旧版 pacing.reply.style（拆条/表情概率）先搬进各自插件配置，再按废弃键清掉。
+  // 旧版 pacing.reply.style（拆条/表情概率）只清理，不再迁入运行配置。
   const styleMigrated = migrateStyleIntoPluginConfig(merged)
   const intervalMigrated = migrateReplyInterval(merged)
   const mapMigrated = migrateGroupMapsToText(merged)

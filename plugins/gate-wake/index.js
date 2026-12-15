@@ -13,7 +13,7 @@
  *   · 唤醒顺序：**@本机 → 引用本机 → 关键词**。@ 优先，因为"@ 了还带正文"是最明确的呼叫。
  *   · 判"是不是在叫本机"看**内容**，不看 @ 的是谁（模型侧纪律见 QQ 线指令文件）——
  *     所以这里只做代码能判的：@ 段、被引发送者、唤醒词，不猜语义。
- *   · 纯 @ / 纯呼名 / 只引用但无正文 → 先登记唤醒，再独立发送应答（callAck）。
+ *   · 纯 @ / 纯呼名 / 只引用但无正文 → 正常唤醒，由模型统一回复。
  *     后续正文由内核等待槽（`pacing.merge.waitMs`）并入同一轮。纯 @ + 带引用直接按被引内容回应。
  *   · **纯呼名不参与关键词冷却**：它不拦、也不写冷却时间戳 —— 两处沾一样就会出现
  *     "刚聊完再喊一声 + 补正文 → 整段没人应"。
@@ -27,12 +27,8 @@
 
 /** 纯呼名判定用的语气词（「名字呀」/「名字～」这种不算正文） */
 const NAME_ONLY_FILLERS = /[呀啊欸诶嘛啦哦喔咯嗯哎哟呜呦]/g
-/** 没有 callAck 句池时的兜底（句池由 persona-voice 挂在 bot.linesPool 上） */
-const DEFAULT_ACK = ['在', '嗯？', '怎么了？', '听着呢']
 /** 没有 poke 句池时的兜底 */
 const DEFAULT_POKE = ['嗯？', '在', '怎么了？', '别戳', '有事说事']
-/** 同一人同群"不重复答应"间隔（旧 callAckMs 默认 20000；schema 没这项，内置） */
-const ACK_DEDUPE_MS = 20000
 /** 同一人回戳冷却（旧 pokeCooldownMs 默认 3000） */
 const POKE_COOLDOWN_MS = 3000
 
@@ -68,7 +64,6 @@ const configSchema = {
     type: 'int', default: 60000, unit: '秒', scale: 1000, group: '唤醒', label: '关键词冷却',
     hint: '同群命中唤醒词后这段时间内再命中只记日志（防刷屏）；纯呼名不参与冷却。',
   },
-  callAck: { type: 'bool', default: true, group: '唤醒', label: '被叫但没正文时答应一声', hint: '纯 @、纯呼名或只引用本机器人时，登记唤醒后单独回一句「在」。合批窗口从唤醒登记起算。' },
   pokeBack: {
     type: 'bool', default: true, group: '唤醒', label: '被戳回一句',
     hint: '有人戳一戳（双击头像）它时：开 = 回一句（从人设句池里挑）；关 = 完全不理。戳一戳不算唤醒，不会进模型、不花 token。',
@@ -249,26 +244,6 @@ function matchKeyword(bot, ev) {
   const text = String(ev.text || '').toLowerCase()
   if (!text) return null
   return wakeWordsOf(bot, ev.groupId).find((k) => text.includes(k)) || null
-}
-
-/** 同群同一人从发送尝试开始去重，回执挂本条呼叫。 */
-async function ackCall(bot, ev, why) {
-  if (effective(bot, 'callAck') === false) return
-  const scratch = scratchOf(bot, ev.chatKey)
-  const key = `callAck:${ev.sender?.qq ?? ''}`
-  if (inCooldown(scratch, key, ACK_DEDUPE_MS)) {
-    bot.log.debug(`${why}: ${ACK_DEDUPE_MS}ms 内已尝试应答`)
-    return
-  }
-  const line = pickLine(bot, 'callAck', DEFAULT_ACK)
-  bot.log.debug(`${why}: 发送呼叫应答「${line}」`)
-  await bot.deliver(ev.chatKey, line, { replyTo: ev.messageId })
-}
-
-function wakeWithAck(bot, ev, why, wake) {
-  ev.wake = wake
-  // 由内核在唤醒登记后启动。后续唤醒钩子仍可拦截这条消息。
-  ev._scratch.callAck = () => ackCall(bot, ev, why)
 }
 
 /**
@@ -487,17 +462,8 @@ export default {
         return
       }
 
-      const hasBody = Boolean(String(ev.text || '').trim())
-        || (ev.images?.length ?? 0) > 0
-        || (ev.files?.length ?? 0) > 0
-
       // ① @本机（最明确）
       if (ev.mentionedSelf) {
-        if (!hasBody && !ev.replyToId) {
-          return wakeWithAck(bot, ev, '纯@(无正文)', { kind: 'at' })
-        }
-        // 有正文直接答；纯 @ + 带引用也直接答 —— 引用本身就是"我在说这条"，
-        // 把被引内容当正文回应（手册 §2.3）
         ev.wake = { kind: 'at' }
         return
       }
@@ -506,7 +472,6 @@ export default {
       const quotingSelf = await isQuotingSelf(bot, ev)
       if (ev._scratch?.resetSignal?.aborted) return
       if (quotingSelf) {
-        if (!hasBody) return wakeWithAck(bot, ev, '纯引用(无正文)', { kind: 'quote' })
         ev.wake = { kind: 'quote' }
         return
       }
@@ -514,10 +479,10 @@ export default {
       // ③ 关键词（支持人设热读词表；取不到 = 不启用，回落由 persona-voice 负责）
       const keyword = matchKeyword(bot, ev)
       if (keyword) {
-        // 纯呼名：复用"纯 @"那套（开窗口等补正文），且**在冷却之前**、**不点冷却** ——
-        // 否则"刚聊完再喊一声 + 补正文"整段没人应
+        // 纯呼名不检查也不刷新关键词冷却。
         if (isNameOnlyCall(ev.text, keyword)) {
-          return wakeWithAck(bot, ev, `纯呼名「${keyword}」(不参与冷却)`, { kind: 'keyword', keyword })
+          ev.wake = { kind: 'keyword', keyword }
+          return
         }
         const scratch = scratchOf(bot, ev.chatKey)
         const cdMs = msOf(effective(bot, 'keywordCooldownMs'))

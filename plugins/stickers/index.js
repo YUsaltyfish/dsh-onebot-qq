@@ -2,7 +2,7 @@
  * stickers — 表情包子插件（id: 'stickers'，order: 80）
  *
  * 存储核心在 `./shelf.js`（自己写的：索引读写 / 哈希去重 / 大小闸 / 挑图 / 清单），
- * 本文件只做三件事：① QQ 入站采集；② GIF 按魔数过滤；③ 提醒/工具/失败降级。
+ * 本文件只做三件事：① QQ 入站采集；② GIF 按魔数过滤；③ 显式工具/失败降级。
  * （2026-10-26 起不再随包携带第三方 vendor；打标/黑名单/画面描述这些用不上的能力一并删了。）
  *
  * 四条纪律（旧代码注释与事故记录，别改）：
@@ -28,7 +28,7 @@ function isGif(buf) {
 }
 
 /**
- * 「这一段是不是一张表情」的**唯一判据**（采集与提示共用）。
+ * 「这一段是不是一张表情」的**唯一判据**（采集用）。
  * 判据 = **协议字段**：`emoji_id` 有值 / `sub_type` 非 0（QQ 实测 1=动画表情、7/11=收藏表情类）。
  * 早先的实现只认 `sub_type === '1'`（字符串），7/11 会被静默滤掉 —— 所以判据按数值判。
  * **不看 summary 字符串**：真人照片/截图也带 `[文件名]` 式 summary，靠字符串猜会把照片灌进库。
@@ -56,8 +56,6 @@ class AsyncQueue {
 
 
 /** 元标签：描述的是"图源/场合大类"，不是情绪，拿它点名只会永远发同一张 → 不许用来匹配提示。 */
-const META_TAGS = new Set(['群聊', '表情包', '二次元', '搞笑', '可爱', '梗图', '网络', '日常', '图片', '动画表情'])
-
 /**
  * 最近发过的图（进程内，最多 30 个 id，最新在前）：只用于**避开重复**，不写索引。
  * 只读模式下 `uses/lastUsed` 不更新，没有这层轮换时"同一个词"会永远挑到同一张。
@@ -86,11 +84,6 @@ export default {
     skipGif: { type: 'bool', default: true, group: '表情包', label: '跳过 GIF（只收静态图）',
       hint: '按内容魔数判（GIF87a/GIF89a），扩展名改成 .jpg 也拦得住；只挡新收的图' },
     collectGroupsOnly: { type: 'bool', default: true, group: '表情包', label: '只在群里收', hint: '开：只收群聊里的表情；关：私聊里的也收。' },
-    stickerEnabled: { type: 'bool', default: true, group: '表情包', label: '回话时允许提醒发表情', hint: '关掉后回话不掷骰提醒发图（上面的「表情包库」是总开关）。' },
-    offerPercent: { type: 'int', default: 80, min: 0, max: 100, step: 1, unit: '%', group: '表情包', label: '主动想起概率',
-      hint: '每轮回话有多大机会被提醒“可以配一张表情”（0=关）；它仍可拒绝 → 实际发出率会低于这个数' },
-    offerCooldownMs: { type: 'int', default: 20, min: 0, max: 3600, step: 1, unit: '秒', scale: 1000, group: '表情包', label: '想起冷却',
-      hint: '同一会话两次"提醒发表情"的最小间隔' },
     maxPerTurn: { type: 'int', default: 1, min: 1, max: 5, step: 1, group: '表情包', label: '每轮最多几张', hint: '一轮回话最多发几张表情（1 张最自然）。' },
   },
 
@@ -99,9 +92,6 @@ export default {
     const log = bot.log
     const dirNow = () => String(cfg.dir || '').trim() || path.join(String(bot.core?.dataDir || '.'), 'qq-stickers')
     let dir = dirNow()
-    // 单位口径（与 admin-bridge 一致）：schema 写 unit:'秒' + scale:1000 ⇒ 配置存**人话单位（秒）**，
-    // 用的时候乘回毫秒。全文件只有这一处换算 —— 内核若改成存毫秒，只改这一行。
-    const cooldownMs = () => Math.max(0, Number(cfg.offerCooldownMs) || 0) * 1000
     const maxPerTurn = () => Math.max(1, Number(cfg.maxPerTurn) || 1)
     // 「收表情（会写索引）」：默认关 → 库只读。关着时**任何**写索引的路径都不跑
     //（采集 / 打标 / 清理手删条目 / 挑图时记 uses），只保留读：挑图、清单、统计。
@@ -112,8 +102,6 @@ export default {
     if (bot.state && typeof bot.state === 'object') bot.state.stickersQueue = queue
 
     let prunedAt = 0
-    const offerAt = new Map() // chatKey -> 上次提醒时间（丢了也只会早提醒一次，不值得进 ChatState）
-
     // 存储核心（自己的实现，见 ./shelf.js）。单写者 = 本插件那条串行队列。
     const createCurrentShelf = () => createShelf({
       dir,
@@ -305,7 +293,7 @@ export default {
         .slice(0, lim).join('\n')
     }
 
-    /** 随机池大小（只读盘，不排队）：掷骰前置判断"挑得到才提示"。 */
+    /** 随机池大小（只读盘，不排队）。 */
     const pickableCount = () => readIndex(dirNow()).items.filter((i) => !i.blocked && i.file).length
 
     /** 控制台「表情包」页顶部那行实时概况（数量随时变 → 由这里现算，不写进 schema 静态文字）。 */
@@ -331,31 +319,6 @@ export default {
       }
     }
 
-    /** 从上下文里找一个能对上的表情标签（给"主动想起"的提示用；找不到返回 ''） */
-    function matchContextTag(ev) {
-      // 只拿**真实聊天内容**匹配：先剥掉内核注入的脚手架行（`[群聊上文]`、`[群历史: …]`）。
-      // 不剥的话「[群聊上文]」里的「群聊」会命中库里带「群聊」标签的那张，
-      // 于是每轮提示都是同一个词、永远发同一张图（2026-10-26 实测 58/64 次点名「群聊」）。
-      const strip = (t) => String(t || '').replace(/^\s*\[(?:群聊上文|群历史)[^\]]*\]\s*$/gm, '')
-      let ctx = strip(ev?.text)
-      if (ev?.historyBlock) ctx += '\n' + strip(ev.historyBlock)
-      if (!ctx.trim()) return ''
-      let items = []
-      try { items = readIndex(dirNow()).items } catch { return '' }
-      const hit = new Set()
-      for (const it of items) {
-        if (!it || it.blocked || !it.file) continue
-        for (const t of (Array.isArray(it.tags) ? it.tags : [])) {
-          const w = String(t || '').trim()
-          if (w.length < 2 || META_TAGS.has(w)) continue // 元标签/单字：没有区分度，不许点名
-          if (ctx.includes(w)) hit.add(w)
-        }
-      }
-      if (!hit.size) return ''
-      // 取**最长**的那个（更具体：「阴阳怪气」优于「好用」），同长度取字典序靠前的，结果稳定
-      return [...hit].sort((a, b) => b.length - a.length || a.localeCompare(b))[0]
-    }
-
     /** 挑图（工具与自检共用；所有触碰索引的动作都走这条队列）。 */
     async function pick(query) {
       if (cfg.enabled === false) return { ok: false, reason: '表情库没开' }
@@ -378,42 +341,7 @@ export default {
       withShelf(() => harvest(segs, ev)).catch((e) => log.warn(`[表情] 采集失败（不影响聊天）: ${e.message}`))
     })
 
-    // ── 入口 ②：主动想起（内核管概率、模型管语境、本插件管挑图） ───────────────
-    // 命中只往 hint 加一行短标记；发不发、发什么由模型定 —— 内核不懂语境，绝不替它直发。
-    // 前置（任一不满足就不掷、零成本）：库开着 / 概率>0 / 冷却已过 / 库里有可挑的图。
-    // 群聊与私聊同样掷骰（2026-11-04 主人定；旧实现私聊不提醒，导致私聊几乎不发）
-    bot.on('before-turn', (ev) => {
-      if (cfg.enabled === false || !ev.wake) return // 没唤醒的消息不该掷骰（也别白推进冷却）
-      if (cfg.stickerEnabled === false) return // 回话时允许提醒发表情（控制台「表情包」页）
-      if (ev.wake.kind === 'welcome') return // 入群欢迎轮只发欢迎语，别塞"发表情包"提醒分心
-      const pct = Number(cfg.offerPercent) || 0
-      if (!(pct > 0)) return
-      const now = Date.now()
-      const cd = cooldownMs()
-      if (cd > 0 && now - (offerAt.get(ev.chatKey) || 0) < cd) return
-      const pool = pickableCount()
-      if (!(pool > 0) || Math.random() * 100 >= pct) return // 挑得到才提示（免得模型白跑一趟）
-      offerAt.set(ev.chatKey, now)
-      // 结合语境：能从最近聊天里对上一个标签就点名，比"随便发一张"更容易被用上
-      const tag = matchContextTag(ev)
-      // 提示要"顺手"，但**不能写成唯一答案**：句式轮换 + 明确许可自选词，
-      // 否则模型会把同一句照抄 40 多次、每轮都发同一张（2026-10-26 实测）。
-      const lead = tag
-        ? [
-          `[表情:这轮可以顺手带一张「${tag}」的 —— 发正文时给 send_message 加 sticker:"${tag}" 就行]`,
-          `[表情:这轮想配图的话，「${tag}」那张挺合适（send_message 加 sticker:"${tag}"）]`,
-          `[表情:要是想配个表情，「${tag}」这个词对得上（sticker:"${tag}"，也可以按你此刻的心情自己换个词）]`,
-        ]
-        : [
-          '[表情:这轮可以顺手带一张 —— send_message 加 sticker:"随便挑"，或按当下心情自己给个词]',
-          '[表情:想配图的话，库里随便挑一张就行（sticker:"随便挑"；也可以自己给个词）]',
-          '[表情:这轮要不要带张表情？sticker:"随便挑" 或你喜欢的词都行]',
-        ]
-      ev.hint.push(lead[Math.floor(Math.random() * lead.length)])
-      log.info(`[表情包] 掷骰命中 (${ev.chatKey}, p=${pct}%, 可挑 ${pool} 张${tag ? `, 语境标签=${tag}` : ''}) → 本轮提示「可以发一张」`)
-    })
-
-    // ── 入口 ③：工具 send_sticker（一轮最多 maxPerTurn 张；target 取当前 TurnContext，不信模型传） ──
+    // ── 入口 ②：工具 send_sticker（一轮最多 maxPerTurn 张；target 取当前 TurnContext，不信模型传） ──
     /**
      * 发一张表情包（本插件唯一的发送实现）：工具 send_sticker 与内核 send_message 的 sticker 参数都走这里。
      * target 只认会话键；每轮上限 / 主动接话条数上限都在这里判，避免两套计数。
@@ -444,10 +372,10 @@ export default {
 
     bot.registerTool('send_sticker', {
       description: '从群里攒下来的表情包库里挑一张发出去（库里的图都是群里真实发过的，带标签）。'
-        + '**只有本轮提示里出现 `[表情:…]` 才发**（历史旧标记不算；本轮没提示 = 不发；对方明确要表情包时例外）。'
+        + '只有用户明确要求表情包时才使用；不因提示中的表情标记或模型自己的判断自动跟发。'
         + 'query 给心情/关键词（「无语」「夸人」「震惊」）或 `#12` 点名；什么都不给 = 真随机挑一张；同一张反复用没问题。'
         + '关键词没命中会随便给你一张；只有点名没找到才返回 ok:false —— 那时别改发别的图，也别在正文里解释。'
-        + '**最快的方式是不单独调本工具**：发正文时给 send_message 加 sticker:"关键词" 即可一并带出；共享每轮上限可在控制台调整。',
+        + '同时要发正文时，也可在 send_message 加 sticker:"关键词" 一并发送；本工具适合单独发图。两种方式共用每轮上限。',
       // DSH `defineTool` 的 parameters 是**扁平**的「属性名 → 值 schema」映射（不是 JSON Schema 的
       // `{type:'object',properties}`）；required 写在属性上 `required: true`。
       parameters: {
@@ -462,7 +390,7 @@ export default {
       },
     })
 
-    // ── 入口 ④：工具 sticker_catalog（先看看有什么，不占每轮 token） ─────────────
+    // ── 入口 ③：工具 sticker_catalog（先看看有什么，不占每轮 token） ─────────────
     bot.registerTool('sticker_catalog', {
       description: '列出库里可用表情包的清单（编号 · 标签/关键词）与库现状。'
         + '想先看看有什么再挑、或要按编号点名（send_sticker 传 query:"#12"）时用它；不用每轮都看。',

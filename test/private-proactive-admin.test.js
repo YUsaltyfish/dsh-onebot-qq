@@ -81,7 +81,7 @@ test('随机窗只留一套主控，成对校验拒绝倒置且不修改配置',
   const silence = byKey('silenceEnabled')
   assert.match(silence.label, /群聊、私聊/)
   assert.match(silence.hint, /私聊主动找话暂停/)
-  assert.match(silence.hint, /群里出现新消息.*仍可能接一句/)
+  assert.match(silence.hint, /群聊只在机会到期后有新消息时交给模型判断/)
 })
 
 test('QQ名单支持文本或数组，保存为去重数字数组，并可清空', () => {

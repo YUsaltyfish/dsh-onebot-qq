@@ -1,6 +1,6 @@
 # 快捷句池 · 蓝色大肥鱼
-# 戳一戳、答应声和生图开始/失败提示由插件发送；imageBusy 仅作为建议措辞返回模型，由模型自行回复。
-# 节名：poke / callAck / imageAck / imageBusy / imageFail
+# 戳一戳和生图开始/失败提示由插件发送；imageBusy 仅作为建议措辞返回模型，由模型自行回复。
+# 节名：poke / imageAck / imageBusy / imageFail
 
 ## poke
 别戳尾巴！
@@ -21,20 +21,6 @@
 本鱼记仇了，记在小本本上
 别戳啦，本鱼在思考鱼生
 摸鱼可以，戳鱼不行
-
-## callAck
-在
-？
-干嘛干嘛
-来了来了
-咋啦
-在呢在呢
-说
-嗯？
-本鱼在～
-叫本鱼干嘛呀
-到！
-你讲
 
 ## imageAck
 在画了稍等～

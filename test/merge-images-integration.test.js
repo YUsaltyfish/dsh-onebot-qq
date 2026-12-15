@@ -15,7 +15,7 @@ async function fixture(t, loadImages = true) {
   writeInstanceConfig(dataDir, {
     onebot: fake.url, outbound: { groupContextCount: 0 },
     pacing: { merge: { enabled: true, waitMs: 5000, loadImages }, reply: { enabled: false } },
-    pluginConfig: { 'gate-wake': { callAck: false }, stickers: { enabled: false }, 'group-memory': { accumulateEnabled: false } },
+    pluginConfig: { stickers: { enabled: false }, 'group-memory': { accumulateEnabled: false } },
   })
   const ctx = createMockCtx({ workspacePath: path.join(dataDir, 'workspace') })
   await apply(ctx, { dataDir, autoConnect: false })

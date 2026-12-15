@@ -1,7 +1,5 @@
 /**
- * test/sticker-offer-scope.test.js — 表情「主动想起」的会话范围（群 + 私聊）。
- *
- * 2026-11-04 主人定：私聊也要掷骰提醒（旧实现私聊直接 return，导致私聊几乎不发）。
+ * test/sticker-offer-scope.test.js — 表情不再随机占用回合提示，显式调用仍可用。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -21,45 +19,42 @@ function boot(t, cfg = {}) {
   for (const it of items) fs.writeFileSync(path.join(dir, it.file), Buffer.alloc(2048, 1))
   fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({ items, nextId: 3 }))
   const hooks = {}
+  const tools = new Map()
+  const sent = []
+  const turns = new Map()
+  let activeTurn = null
   const bot = {
-    cfg: { enabled: true, dir, offerPercent: 100, offerCooldownMs: 0, maxPerTurn: 1, ...cfg },
+    cfg: { enabled: true, dir, maxPerTurn: 1, ...cfg },
     core: { dataDir: dir }, shared: {}, state: {}, onebot: {},
     log: Object.fromEntries(['info', 'warn', 'debug', 'error'].map((k) => [k, () => {}])),
     on: (stage, fn) => { hooks[stage] = fn },
-    registerTool: () => {},
+    registerTool: (name, tool) => tools.set(name, tool),
+    currentTurn: (target) => (target ? turns.get(target) : null) || activeTurn,
+    sendMedia: async (target, media, caption) => { sent.push({ target, media, caption }) },
   }
   stickers.setup(bot)
-  return { dir, hooks }
+  return { dir, hooks, tools, sent, turns, bot, setActiveTurn: (turn) => { activeTurn = turn } }
 }
 
-const ev = (chatKey, isGroup) => ({
-  chatKey, isGroup, text: '', hint: [], _scratch: {}, wake: { kind: isGroup ? 'at' : 'private' },
+test('表情不再随机往 before-turn 注入提示（即使库有图、概率配置为 100）', (t) => {
+  const h = boot(t, { offerPercent: 100, stickerEnabled: true })
+  assert.equal(h.hooks['before-turn'], undefined, '插件不应注册随机表情回合提示')
 })
 
-test('表情主动想起：私聊与群聊都掷骰提醒（2026-11-04 起私聊不再被跳过）', (t) => {
-  const h = boot(t)
-  const dm = ev('private:10001', false)
-  h.hooks['before-turn'](dm)
-  assert.ok(dm.hint.some((x) => x.includes('[表情:')), `私聊应提示可发表情，实际 hint=${JSON.stringify(dm.hint)}`)
+test('显式 send_sticker 仍可发送，并与 send_message 共用每轮上限', async (t) => {
+  const h = boot(t, { maxPerTurn: 1 })
+  const send = h.tools.get('send_sticker')
+  assert.ok(send, '应保留显式 send_sticker 工具')
+  const turn = { chatKey: 'private:10001' }
+  h.turns.set(turn.chatKey, turn)
+  h.setActiveTurn(turn)
 
-  const grp = ev('group:20001', true)
-  h.hooks['before-turn'](grp)
-  assert.ok(grp.hint.some((x) => x.includes('[表情:')), '群聊照旧提醒')
-})
+  const first = await send.execute({ query: '#1' })
+  assert.equal(first.ok, true)
+  assert.equal(h.sent.length, 1)
+  assert.equal(turn.stickersSent, 1)
 
-test('表情主动想起：概率 0 时群聊私聊都不提醒', (t) => {
-  const h = boot(t, { offerPercent: 0 })
-  for (const [key, isGroup] of [['private:10001', false], ['group:20001', true]]) {
-    const e = ev(key, isGroup)
-    h.hooks['before-turn'](e)
-    assert.equal(e.hint.length, 0, `${key} 概率 0 不应提醒`)
-  }
-})
-
-test('表情主动想起：库为空时私聊也不提醒（不为空库白跑一趟）', (t) => {
-  const h = boot(t)
-  fs.writeFileSync(path.join(h.dir, 'index.json'), JSON.stringify({ items: [], nextId: 1 }))
-  const dm = ev('private:10001', false)
-  h.hooks['before-turn'](dm)
-  assert.equal(dm.hint.length, 0)
+  const second = await h.bot.shared.stickerSend({ target: turn.chatKey, query: '#2', turnCtx: turn })
+  assert.equal(second.ok, false)
+  assert.match(second.reason, /上限/)
 })

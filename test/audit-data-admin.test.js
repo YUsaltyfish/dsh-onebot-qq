@@ -80,7 +80,7 @@ test('readValue / writeValue：核心项按 scale 换算、插件项原样存；
   assert.equal(readValue(h.kernel, 'group-memory.maxBytes', raw), 30000)
 
   assert.throws(() => writeValue(h.kernel, 'unknown.evilKey', 1, raw), /白名单/)
-  assert.throws(() => writeValue(h.kernel, 'outbound.quoteAfterMsgs', 'abc', raw), /整数/)
+  assert.throws(() => writeValue(h.kernel, 'outbound.quoteAfterMsgs', 4, raw), /白名单/)
   assert.throws(() => writeValue(h.kernel, 'group-welcome.mode', 'nope', raw), /可选项|未知/)
 })
 
@@ -90,7 +90,7 @@ test('createConfigStore.update：落盘（备份 + 原子写）+ kernel.reloadCo
   const before = store.read()
   const res = await store.update((raw) => {
     raw.pacing.reply.maxChars = 90
-    raw.pluginConfig['gate-wake'] = { ...(raw.pluginConfig['gate-wake'] || {}), callAck: false }
+    raw.pluginConfig['gate-wake'] = { ...(raw.pluginConfig['gate-wake'] || {}), pokeBack: false }
   }, { what: 'test-update' })
   assert.equal(res.ok, true)
   assert.ok(res.backup, '应生成备份文件')
@@ -1100,13 +1100,12 @@ function makeStickerLib(dataDir, items) {
   return dir
 }
 
-test('表情提示不吃脚手架标签：上下文里的「[群聊上文]」不能点名库里的「群聊」标签', async (t) => {
+test('表情不自动提示：上下文脚手架与库标签不会注入表情建议', async (t) => {
   const h = await boot(t, {
-    // 掷骰概率现在归 stickers.offerPercent 自己（100 = 每轮必掷、必提醒）
     config: {
       pluginConfig: {
         'gate-wake': { adminQq: ADMIN_QQ },
-        stickers: { enabled: true, dir: 'qq-stickers', offerPercent: 100, offerCooldownMs: 0 },
+        stickers: { enabled: true, dir: 'qq-stickers' },
       },
     },
   })
@@ -1119,7 +1118,7 @@ test('表情提示不吃脚手架标签：上下文里的「[群聊上文]」不
   await waitFor(() => h.ctx._prompts[0], { label: '进模型' })
   const prompt = h.ctx._prompts[0].content.map((c) => c.text).join('\n')
   assert.ok(!prompt.includes('sticker:"群聊"'), '不能用元标签「群聊」点名（它就是"总发同一张"的根因）')
-  assert.ok(prompt.includes('[表情:'), '仍要有表情提示')
+  assert.ok(!prompt.includes('[表情:'), '不应再随机注入表情建议')
 })
 
 test('表情挑图轮换：同一个词连发两次不重复（只读模式不写索引也能轮换）', async (t) => {

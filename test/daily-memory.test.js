@@ -304,7 +304,7 @@ test('旧页脚来源在下一次提交迁入进度，空操作不改已提交�
   assert.equal((await h.run()).calls, 0)
 })
 
-test('old entries are randomly forgotten after 3 days; promises are never forgotten', async (t) => {
+test('old stable and unexpired recent entries are retained without new interactions', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'daily-forget-'))
   t.after(() => { assert.ok(dir.startsWith(os.tmpdir())); fs.rmSync(dir, { recursive: true, force: true }) })
   const archive = path.join(dir, 'archive'), memory = path.join(dir, 'memory')
@@ -312,19 +312,19 @@ test('old entries are randomly forgotten after 3 days; promises are never forgot
   const old = new Date(Date.now() - 10 * 86400000).toISOString()
   const entries = [
     { id: '1', section: 'stable', text: '旧印象', sourceIds: [], updatedAt: old, expiresAt: null },
-    { id: '2', section: 'promises', text: '答应过的事', sourceIds: [], updatedAt: old, expiresAt: null },
+    { id: '2', section: 'recent', text: '近期共同经历', sourceIds: [], updatedAt: old, expiresAt: new Date(Date.now() + 86400000).toISOString() },
   ]
   fs.writeFileSync(path.join(memory, '123456.md'), [
-    '# 对话记忆', '', '<!-- qq-memory-managed -->', '', '## 稳定记忆', '- [1] 旧印象', '', '## 近期记忆', '', '## 约定与承诺', '- [2] 答应过的事', '',
+    '# 对话记忆', '', '<!-- qq-memory-managed -->', '', '## 稳定记忆', '- [1] 旧印象', '', '## 近期记忆', '- [2] 近期共同经历', '', '## 约定与承诺', '',
     `<!-- qq-memory-v1:${JSON.stringify({ entries, nextId: 3 })} -->`, '',
   ].join('\n'))
   const acc = createDailyAccumulator({
     bot: { core: { archive: { dir: archive } }, dsh: { async runIsolatedTask() { return {} } } },
-    cfg: {}, log: { warn() {}, info() {} }, dataDirOf: () => dir, memoryDirOf: () => memory, invalidateMemoryOf() {}, random: () => 0,
+    cfg: {}, log: { warn() {}, info() {} }, dataDirOf: () => dir, memoryDirOf: () => memory, invalidateMemoryOf() {},
   })
   const r = await acc.sync({ confirm: true })
-  assert.equal(r.forgotten, 1)
+  assert.equal(r.forgotten, undefined)
   const saved = fs.readFileSync(path.join(memory, '123456.md'), 'utf8')
-  assert.doesNotMatch(saved, /旧印象/)
-  assert.match(saved, /答应过的事/, 'promises 不能被随机遗忘')
+  assert.match(saved, /旧印象/)
+  assert.match(saved, /近期共同经历/)
 })

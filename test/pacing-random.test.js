@@ -241,13 +241,13 @@ test('actual split sends count once and human inbound during a candidate prevent
   assert.equal(h.draws(), count)
 })
 
-test('busy group waits for topic context while due topic still uses scoring and no-send consumes', async () => {
-  const h = setup({ draws: [0], reply: { topicMinMsgs: 1, weights: { intercept: 100 } } })
+test('single short group message is submitted after a due opportunity; no-send consumes it', async () => {
+  const h = setup({ draws: [0] })
   h.advance(HOUR)
   h.p.noteInbound(h.ev())
   await h.tick()
   assert.equal(h.calls.filter((call) => call.isGroup).length, 0)
-  h.p.consider(h.ev())
+  h.p.consider(h.ev(true, { text: '嗯' }))
   await settle()
   assert.equal(h.calls.filter((call) => call.isGroup).length, 1)
   assert.equal(h.p.timingStateSnapshot()['group:12345'].unanswered, 0)

@@ -50,11 +50,7 @@ export function setPath(obj, dotted, value) {
 const round3 = (n) => Math.round(n * 1000) / 1000
 const round6 = (n) => Math.round(n * 1e6) / 1e6
 
-/**
- * 子插件里**不在控制台聚合里渲染**的字段（插件配置保留，由专属页面/编辑页管理）。
- * 拆条 / 表情概率现在归各自插件所有（`pluginConfig['persona-voice']` / `.stickers`），
- * 显示在插件自己的页面里，不再隐藏。
- */
+/** 子插件中由专属页面管理、不在控制台聚合渲染的字段。 */
 const HIDDEN_PLUGIN_FIELDS = {
   'message-monitor': new Set(['rules']), // 规则由专属编辑页管理，不渲染通用输入框
 }
@@ -134,11 +130,6 @@ export const CORE_CONTROLS = [
     hint: '合并转发卡片里每个节点最多这么多字。',
   },
   {
-    key: 'outbound.quoteAfterMsgs', group: '消息设置', type: 'int', label: '引用门槛（唤醒后插了几条才挂引用）',
-    min: 0, max: 50, step: 1, default: 3,
-    hint: '本群在“唤醒那条”之后又插了 N 条才允许挂引用；0 = 一律不自动挂。',
-  },
-  {
     key: 'outbound.groupContextCount', group: '群聊', type: 'int', label: '入站条数上限',
     min: 0, max: 50, step: 1, default: 10,
     hint: '**每轮最多带几条“还没给它看过的”群消息**（不是固定带这么多）。\n'
@@ -184,7 +175,7 @@ export const CORE_CONTROLS = [
   },
 
   // ── 主动接话：没人叫也偶尔接一句（高级项默认折叠）─────────────
-  // 群聊、私聊共用小时级随机窗；连续对话保留独立限制。
+  // 群聊、私聊共用小时级随机窗；连续对话单独计时。
   {
     key: 'pacing.reply.enabled', group: '主动接话', type: 'bool', label: '允许主动接话（没人叫也偶尔接一句）', default: false,
     hint: '群聊和私聊共用总开关，关掉后只在被叫时回话。群聊还要在「群聊」页勾「允许主动接话」；私聊只对下面明确填写的 QQ 生效，名单默认空。',
@@ -238,58 +229,17 @@ export const CORE_CONTROLS = [
   {
     key: 'pacing.reply.silenceEnabled', group: '主动接话', type: 'bool', label: '群聊、私聊冷场时也主动找话', default: true,
     hint: '群聊、私聊共用冷场开关和随机间隔。开 = 到机会时即使没人说话也可主动找话；'
-      + '关 = 私聊主动找话暂停，群聊不再定时找话，但群里出现新消息、且语境合适时仍可能接一句。',
+      + '关 = 私聊主动找话暂停，群聊只在机会到期后有新消息时交给模型判断。',
+  },
+  // 同群最近唤醒者的续聊窗口，不做情境评分。
+  {
+    key: 'pacing.reply.continuation.enabled', group: '主动接话', section: '连续对话', type: 'bool', label: '允许最近唤醒者继续对话', default: false,
+    hint: '同群最近唤醒本机器人的人，在有效期内再发言无需重复 @。合批期间并入当前轮，合批结束后立即作为续聊候选，由模型决定是否回复。仅在允许主动接话的群生效，遵守总开关和免打扰设置。',
   },
   {
-    key: 'pacing.reply.sensitivity', group: '主动接话', type: 'int', label: '语境敏感度（越高越挑时机）', unit: '%',
-    scale: 0.01, min: 0, max: 100, step: 5, default: 0.45,
-    hint: '先给群消息按语境打分（问句、正在热聊、它很久没说话…分高；@别人、纯表情分低），分够高才接。',
-  },
-  // ── 连续对话（2026-10-27）：被真人叫过并回过话之后，隔一会儿把这期间的新消息塞回模型再判一次 ──
-  // 控制台：8 项全部暴露，但不平铺在页面上——`section:'连续对话'` 让前端收进「主动接话」页里
-  // 一个独立的折叠块（和「高级」按钮同一种交互），默认收起，免得把常用项挤下去。
-  {
-    key: 'pacing.reply.continuation.enabled', group: '主动接话', section: '连续对话', type: 'bool', label: '连续对话（回完话后再看要不要补一句）', default: false,
-    hint: '开 = 被真人叫过、它回过话之后，等「回完话后等多久检查」这么久，把这期间群里新说的话再看一遍：'
-      + '想补就补一句，不想补就什么都不发。\n'
-      + '防自转：只有真人唤醒才会开这条链，一次唤醒只检查一次，且必须有人类新消息才会检查。'
-      + '总开关（允许主动接话）关掉时它也不工作。',
-  },
-  {
-    key: 'pacing.reply.continuation.delayMs', group: '主动接话', section: '连续对话', type: 'int', label: '回完话后等多久检查', unit: '秒',
+    key: 'pacing.reply.continuation.delayMs', group: '主动接话', section: '连续对话', type: 'int', label: '同人续聊有效期', unit: '秒',
     scale: 1000, min: 30, max: 300, step: 10, default: 120000,
-    hint: '从它**发出回复**那一刻开始计时。到点时如果没人再叫它 → 看这期间有没有新的人类消息，再决定要不要补一句。',
-  },
-  {
-    key: 'pacing.reply.continuation.bonus', group: '主动接话', section: '连续对话', type: 'float', label: '情境加分', min: 0, max: 3, step: 0.1, default: 1.5,
-    hint: '和「主动接话」共用同一套语境权重与门槛，这里只是给"刚聊过"这个情境加的分（直接加到分数上）。\n'
-      + '0 = 完全按原权重（续聊几乎永远过不了门槛）；调高 = 更容易补这一句。默认 1.5。',
-  },
-  {
-    key: 'pacing.reply.continuation.hourlyMax', group: '主动接话', section: '连续对话', type: 'int', label: '每群每小时最多补几次', unit: '次',
-    min: 1, max: 20, step: 1, default: 5,
-    hint: '防话痨：每个群每小时最多起几次续聊检查。和下面的「两次续聊最小间隔」一起，两个都满足才会触发。',
-  },
-  {
-    key: 'pacing.reply.continuation.minGapMs', group: '主动接话', section: '连续对话', type: 'int', label: '两次续聊最小间隔', unit: '分钟',
-    scale: 60000, min: 1, max: 60, step: 1, default: 300000,
-    hint: '两次续聊检查之间至少隔这么久，防止"刚补完又补"。默认 5 分钟。',
-  },
-  {
-    key: 'pacing.reply.continuation.maxPerChain', group: '主动接话', section: '连续对话', type: 'int', label: '一次唤醒最多检查几次', unit: '次',
-    min: 1, max: 3, step: 1, default: 1,
-    hint: '**防自转的核心**：一次真人唤醒最多只走 1 次续聊检查（默认 1）。'
-      + '调成 2~3 会让它在一段对话里多回看几次，也更容易显得"黏人"，建议先保持 1。',
-  },
-  {
-    key: 'pacing.reply.continuation.requireNewMessage', group: '主动接话', section: '连续对话', type: 'bool', label: '必须有人类新消息才检查', default: true,
-    hint: '开（推荐）：它回完之后，群里必须有人再说话，才会做续聊检查；没人说话就彻底不触发。\n'
-      + '关：没人接话也会隔一会儿自己回看一次，按当前语境打分（没有新消息时不会引用旧消息）——容易变成"自问自答"，不建议关。',
-  },
-  {
-    key: 'pacing.reply.continuation.quoteLastHuman', group: '主动接话', section: '连续对话', type: 'bool', label: '续聊时引用最后一条人类消息', default: false,
-    hint: '开 = 补的那一句会挂在"最后一条人类消息"下面（引用），视觉上更像在接话；关 = 普通发言。\n'
-      + '注意：主动接话/续聊默认不 @ 任何人，这里只控制引用（挂哪条消息）。',
+    hint: '从唤醒时开始计时，本机器人实际发出回复后重新计时。到期只关闭窗口，不会定时回看或补话。',
   },
   {
     key: 'pacing.reply.maxChars', group: '主动接话', type: 'int', label: '主动接话建议字数', unit: '字',
@@ -304,25 +254,10 @@ export const CORE_CONTROLS = [
 
   // ── 主动接话·高级（控制台折叠在「高级」按钮里，一般不用动）─────
   {
-    key: 'pacing.reply.topicWindowMs', group: '主动接话', advanced: true, type: 'int', label: '机会窗口（到点后再等多久时机）', unit: '分钟',
+    key: 'pacing.reply.topicWindowMs', group: '主动接话', advanced: true, type: 'int', label: '群聊冷场时长', unit: '分钟',
     scale: 60000, min: 1, max: 30, step: 1, default: 600000,
-    hint: '到了机会点后在窗口里等一条“值得接”的消息；一直等不到就放弃这次机会（不硬凑）。',
+    hint: '启用冷场找话后，群内连续安静这么久且随机机会已到，才会提交冷场候选。群里有新消息时，由模型判断是否接话。',
   },
-  {
-    key: 'pacing.reply.topicMinMsgs', group: '主动接话', advanced: true, type: 'int', label: '窗口内至少几条消息才按话题接',
-    min: 1, max: 20, step: 1, default: 3,
-    hint: '窗口里消息太少就不按“话题”挑时机（防硬接）；冷场找话不受这条限制。',
-  },
-  // 9 项语境权重：只影响主动接话的“挑时机”，一般只调语境敏感度就够
-  { key: 'pacing.reply.weights.intercept', group: '主动接话', advanced: true, type: 'float', label: '语境分：基础分（截距）', min: -5, max: 5, step: 0.05, default: -1.2005, hint: '所有加分项都从这一分开始；数越负整体越安静。' },
-  { key: 'pacing.reply.weights.mentionBot', group: '主动接话', advanced: true, type: 'float', label: '语境分：提到它名字', min: -5, max: 5, step: 0.05, default: 1.5852, hint: '消息里出现它的名字/别名时加分（真 @ 或叫到走唤醒那条路，不看这些分）。' },
-  { key: 'pacing.reply.weights.atOther', group: '主动接话', advanced: true, type: 'float', label: '语境分：@ 了别人', min: -5, max: 5, step: 0.05, default: -1.1157, hint: '群友在点名别人 = 不是冲它来的，减分。' },
-  { key: 'pacing.reply.weights.hasQuestion', group: '主动接话', advanced: true, type: 'float', label: '语境分：在提问（问号）', min: -5, max: 5, step: 0.05, default: 0.4807, hint: '消息带问号 = 这话在等人回应，加分。' },
-  { key: 'pacing.reply.weights.placeholderOnly', group: '主动接话', advanced: true, type: 'float', label: '语境分：只有表情/图', min: -5, max: 5, step: 0.05, default: -1.0281, hint: '只有表情包/图片、没有文字可接，减分。' },
-  { key: 'pacing.reply.weights.selfRatio', group: '主动接话', advanced: true, type: 'float', label: '语境分：它自己的话占比', min: -5, max: 5, step: 0.05, default: 2.6525, hint: '近 5 分钟群里的话有多少是它说的；权重最大的一项。' },
-  { key: 'pacing.reply.weights.recentCount', group: '主动接话', advanced: true, type: 'float', label: '语境分：群里刷屏程度', min: -5, max: 5, step: 0.05, default: -0.0367, hint: '近 5 分钟的消息条数；越刷屏越观望。' },
-  { key: 'pacing.reply.weights.logSecondsSinceBot', group: '主动接话', advanced: true, type: 'float', label: '语境分：它多久没说话', min: -5, max: 5, step: 0.05, default: 0.0571, hint: '距它上次发言的秒数取对数；越久没说话越有信心。' },
-  { key: 'pacing.reply.weights.pendingCount', group: '主动接话', advanced: true, type: 'float', label: '语境分：一次来几条', min: -5, max: 5, step: 0.05, default: 0.1012, hint: '它正在回一轮时又来消息 = 群里正热，小幅加分。' },
 
   // ── 其他（2026-10-20）：原来隐藏的 权限/门禁/文件/发图/头像 五组统一并到这一页 ──
   {
@@ -727,7 +662,7 @@ function controlView(entry, rawConfig, kernel) {
     if (!String(entry.key).startsWith(`${entry.plugin}.`)) view.mapped = true
   }
   if (entry.secret) view.secret = true
-  // 进阶项：控制台默认折叠在「高级」按钮里（比如主动接话的语境权重）
+  // 进阶项：控制台默认折叠在「高级」按钮里
   if (entry.advanced) view.advanced = true
   // 具名折叠块：前端据此在同一个标签页里额外渲染一个独立折叠区（如「连续对话」）
   if (entry.section) view.section = entry.section

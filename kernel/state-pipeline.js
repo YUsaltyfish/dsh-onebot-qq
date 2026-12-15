@@ -24,7 +24,7 @@ export function currentTurn() {
 const emptyChatState = () => ({
   lastSendAt: 0,      // 自发接话的"静默期"判据
   lastInboundAt: 0,
-  arrivalSequence: 0, // 本线消息入站序号，回合记录基线，不受异步准入耗时影响
+  arrivalSequence: 0, // 主动候选准备期间检测真人新消息，避免过期候选抢答
   lastContextId: null, // 群上文水位（只补新消息，不整份重发）
   lastContextTime: null,
   lastContextTimeIds: [],
@@ -234,7 +234,7 @@ async function sendLongAsForward({ onebot, log, target, text, longForward, reply
 
 /**
  * 构造**唯一出站口** `deliver(target, text, opts)`，并在它身上挂两个东西：
- *   · `deliver.onDecorate(fn)` —— 插件挂出站装饰（契约 bot.onOutbound；引用锚定夺/拆条/自发轮去引用）
+ *   · `deliver.onDecorate(fn)` —— 插件挂出站装饰（契约 bot.onOutbound；例如主动接话轮守卫）
  *   · `deliver.media(target, cqBody, caption)` —— 带媒体 CQ 串的出站（契约 bot.sendMedia）
  *
  * deliver 内部四步是契约硬编码顺序（OUTBOUND_PHASE）：① 抽 [AT:] → ② 脱敏+合法化 → ③ decorate → ④ 发送+留档。
@@ -243,7 +243,7 @@ async function sendLongAsForward({ onebot, log, target, text, longForward, reply
  *
  * @param {{onebot: object, log?: object, adminQq?: number|string|null, longForward?: object, replyMaxLength?: number,
  *          onAfterSend?: Function, outboundHooks?: Function[], beforeSend?: Function}} cfg
- *   beforeSend(rec) —— 每次真实发送前的最终守卫（文本/媒体/降级子条共用）；异常拒发，不能吞。
+  *   beforeSend(rec) —— 每次真实发送前的最终守卫（文本/媒体共用）；异常拒发，不能吞。
  *   onAfterSend(rec) —— 发送成功后的落点：留档 + ChatState.markSent 都收口在这儿
  *   （deliver 不持有 ChatState，免得同一份状态两处写）
  *   outboundHooks —— 宿主自己的出站钩子数组（与 deliver.onDecorate 同一个池子，便于宿主把
@@ -290,13 +290,8 @@ export function createDeliver({ onebot, log = console, adminQq = null, longForwa
       text: toWellFormedText(safe.text),
       ats: [...new Set(ats)],
       replyTo: opts.replyTo == null || !Number.isInteger(rawRt) || rawRt === 0 ? null : rawRt,
-      noReply: opts.replyTo !== undefined && opts.replyTo !== null && rawRt === 0,
       mode: 'plain',
       turnCtx: opts.turnCtx ?? null,
-      // 只有"模型通过 send_message 工具发的回复"才允许内核自动挂引用。
-      // 命令 / 答应声 / 冷却 / 生图失败提示等出站没有自己的回合上下文，挂引用只会引错人。
-      autoQuote: opts.autoQuote === true,
-      fromTool: opts.fromTool === true, // 模型经 send_message 发的正文（拆条等"像真人"的加工只对它做）
     }
     for (const fn of [...hooks]) {
       try { await fn(out) } catch (e) { log.error(`[出站] decorate 钩子异常(忽略): ${e.stack || e.message}`) }
@@ -334,26 +329,6 @@ export function createDeliver({ onebot, log = console, adminQq = null, longForwa
     log.info(`[出站] 发送 ${to} (id=${messageId ?? '?'}, ${out.text.length} 字, ${mode}${safe.hits.length ? ', 脱敏 ' + safe.hits.join('/') : ''})`)
     // 留档 + markSent：留档失败绝不反报"发送失败"（话已经发出去了）
     await afterSend(rec)
-    if (out.splitPlan) {
-      const { parts, delayMs } = out.splitPlan
-      rec.split = true
-      rec.status = 'sent'
-      rec.parts = [{ index: 1, status: 'sent', messageId, text: rec.text }]
-      // 首条确认成功才启动尾条；不在装饰阶段留下后台定时发送。
-      for (let i = 1; i < parts.length; i++) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs * (i === 1 ? 2 : 1)))
-        try {
-          const tail = await deliver(to, parts[i], { turnCtx: out.turnCtx })
-          rec.parts.push({ index: i + 1, status: 'sent', messageId: tail.messageId, text: tail.text })
-        } catch (e) {
-          log.warn(`[拆条] 第 ${i + 1} 条发送未确认 (${to}): ${e.message}`)
-          rec.status = 'partial'
-          rec.parts.push({ index: i + 1, status: 'unknown', messageId: null })
-          for (let j = i + 1; j < parts.length; j++) rec.parts.push({ index: j + 1, status: 'not_sent', messageId: null })
-          break
-        }
-      }
-    }
     return rec
   }
 
@@ -397,7 +372,7 @@ export function createDeliver({ onebot, log = console, adminQq = null, longForwa
 
   /**
    * 配置热更新（宿主 reloadConfig 用）：脱敏豁免的主人 QQ / 长文卡片阈值 / 单条上限。
-   * 引用阈值（quoteAfterMsgs）由宿主的 decorate 钩子现读运行时配置，不在这里。
+   * 引用不由内核自动添加或删除；需要引用时由调用方显式传入 replyTo。
    */
   deliver.configure = ({ adminQq: nextAdminQq, longForward: nextLongForward, replyMaxLength: nextReplyMaxLength } = {}) => {
     if (nextAdminQq !== undefined) adminQq = nextAdminQq

@@ -12,7 +12,7 @@
 |---|---|---|
 | Windows | 10 / 11 x64 | `winver` |
 | Node.js | **>= 22 LTS** | `node --version` → `v22.x` |
-| DSH | **>= 0.2.1-rc.2 < 0.3.0** | `dsh --version` |
+| DSH | `>=0.3.0-rc.1 <0.4.0` | `dsh --version`，另需满足对应 DSH 的 Node.js 要求 |
 | OneBot v11 协议端 | 任意近期版本（如 SnowLuma 等实现） | 协议端 WebUI 能打开、QQ 已登录、WS `3001` / HTTP `3000` 可访问 |
 | SnowLuma（可选） | v2.2.0，OneBot v11 实现；发行包分「完整版（内置 Node 24）」与「lite（需 Node 24.22.1+）」 | 见 §三末「用 SnowLuma（可选）」 |
 | QQ 账号 | 建议小号 | — |

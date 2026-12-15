@@ -71,7 +71,7 @@ export default {
 
     /** 命令回执统一出口：deliver 之后这条消息到此为止（除 /history 外都不进模型） */
     async function reply(ev, text, name) {
-      await bot.deliver(ev.chatKey, text) // ⚠️ 唯一出站口；引用/拆条/脱敏由内核出站链路定夺
+      await bot.deliver(ev.chatKey, text) // ⚠️ 唯一出站口；脱敏与协议适配由内核出站链路定夺
       ev.stopped = true
       ev.stopReason = `commands:${name}`
     }

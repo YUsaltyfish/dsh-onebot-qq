@@ -15,7 +15,7 @@ async function fixture(t, merge = false) {
   const h = await bootKernel({ config: {
     pacing: { merge: { enabled: merge, waitMs }, reply: { enabled: false } },
     outbound: { groupContextCount: 5 },
-    pluginConfig: { 'gate-wake': { callAck: false }, stickers: { enabled: false }, 'group-memory': { accumulateEnabled: false } },
+    pluginConfig: { stickers: { enabled: false }, 'group-memory': { accumulateEnabled: false } },
   } })
   t.after(h.dispose)
   // 像 WS 回调一样，前一帧返回的 Promise 仍挂起时也可接收后一帧。
