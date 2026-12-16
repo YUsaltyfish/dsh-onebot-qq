@@ -31,7 +31,7 @@ export const STAGES = ['pre-gate', 'passive-tap', 'intercept', 'wake', 'before-t
  *  `deliver()` 内部顺序（**内核硬编码，不可改**）：
  *    1. extractAt   —— 抽 `[AT:名字]` / `[AT:qq=号]`（必须在脱敏前！）
  *    2. sanitize    —— 六项脱敏 + toWellFormedText（唯一豁免：主人私聊）
- *    3. decorate    —— ← 插件挂这里（长文卡片等出站适配）
+ *    3. decorate    —— ← 插件挂这里（出站适配）
  *    4. send+archive—— 发协议端 + 写 out 留档
  */
 export const OUTBOUND_PHASE = 'decorate'
@@ -115,8 +115,7 @@ export function createTurnContext(ev) {
  * @property {string} text          正文（已脱敏；插件不要回写敏感内容）
  * @property {number[]} ats         要 @ 的 QQ 号
  * @property {number|null} replyTo  引用哪条（null=不引用；仅按显式工具参数设置）
- * @property {'plain'|'reply'|'at'|'forward'} mode  最终发送形态
- * @property {boolean} [noForward]   true = 不许套长文卡片（主动接话轮用）
+ * @property {'plain'|'reply'|'at'} mode  最终发送形态（仅记录：plain / reply / at）
  * @property {object|null} turnCtx  本轮上下文（主动接话轮 = wakeKind 'proactive'）
  */
 
@@ -144,7 +143,7 @@ export function createTurnContext(ev) {
  * | `bot.log` | `{ info, warn, error, debug }` |
  * | `bot.contractVersion` | 契约版本 |
  * | `bot.on(stage, fn, opts?)` | 挂入站阶段；`fn(ev)`；`opts.order` 覆盖插件 order |
- * | `bot.onOutbound(fn)` | 挂出站 decorate；`fn(out)`；可改 `out.mode / out.replyTo / out.text`；不是送达确认 |
+ * | `bot.onOutbound(fn)` | 挂出站 decorate；`fn(out)`；可改 `out.text / out.ats / out.replyTo`；不是送达确认 |
  * | `bot.onAfterSend(fn)` | 成功出站后通知 `fn(rec)`；失败不触发，返回取消订阅函数 |
  * | `bot.registerCommand(name, def)` | `{ permission:'any'\|'master', description, handler(ev, args) }`；内核统一校验权限，未知值拒绝。终结消息的长任务可用 `background:true`，同步进入处理器后释放同线入站队列 |
  * | `bot.registerTool(name, toolDef)` | `toolDef` = `{ description, parameters, execute(args) }`（返回普通值即可）；返回值里带 `imageFile`（本地图片路径）时，内核把它存成 DSH 附件、把图片本身附在工具结果里交给模型（附件服务不可用则去掉该字段、只留其余内容） |

@@ -38,7 +38,7 @@ DSH 插件式 QQ 机器人，经 OneBot v11 收发消息——协议端随你挑
 dsh plugin --profile web add github:YUsaltyfish/dsh-onebot-qq
 
 # 本地 tgz
-dsh plugin --profile web add /abs/path/dsh-onebot-qq-0.1.2.tgz
+dsh plugin --profile web add /abs/path/dsh-onebot-qq-0.2.0.tgz
 
 # 本地目录（link 不复制源码；改代码后需插件重载或重启）
 dsh plugin --profile web add link:/abs/path/dsh-onebot-qq
@@ -46,7 +46,7 @@ dsh plugin --profile web add link:/abs/path/dsh-onebot-qq
 
 也可以在 DSH 桌面端「设置 → 插件」里填仓库地址安装。装完或升级后需要**重启一次目标 profile**，别让旧代码继续替它打卡上班；完整步骤、升级、卸载、回滚见 [安装与卸载](docs/安装与卸载.md)。
 
-> **可选**：配套插件 `dsh-onebot-qq-opsgate` 可把 `ops_*` / agent-team / MCP 等全局工具从 QQ 会话摘掉（必须装在 `dsh-onebot-qq` 之后）。不装也能用，只是 QQ 会话工具面更大、token 消耗略增，等于把整个工具箱摊给群友围观，见 [安装与卸载 §三](docs/安装与卸载.md#可选qq-线工具门挡住全局工具)。
+> **QQ 线现在使用完整 DSH 工具面**：内置 `qq-chat` preset 已放开 shell、文件、搜索、任务、技能、子代理等原生工具。旧的 `dsh-onebot-qq-opsgate` 会覆盖 `qq-chat` 并重新隐藏这些工具；默认不再需要它，若之前装过请先移除。
 
 ## 快速开始
 

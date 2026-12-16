@@ -7,7 +7,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { STAGES, createTurnContext, isMasterPrivate } from '../contracts.js'
 import {
-  escapeCq, extractAtMarkers, sanitizeSensitive, toWellFormedText, splitLongText, clipChars,
+  escapeCq, extractAtMarkers, sanitizeSensitive, toWellFormedText, clipChars,
 } from './format.js'
 
 /** 本轮 TurnContext 的 AsyncLocalStorage：工具执行时 `currentTurn()` 靠它取（契约 bot.currentTurn） */
@@ -196,43 +196,6 @@ export class Pipeline {
 // ============================================================
 
 /**
- * 超长消息 → 合并转发卡片（需求：超长消息发成一张卡片，不刷屏）。
- * 卡片失败要**降级成普通分段**，话不能吞。独立成函数只是为了让 deliver 读得完。
- */
-async function sendLongAsForward({ onebot, log, target, text, longForward, replyMaxLength, checkBeforeSend }) {
-  const lf = longForward || {}
-  const chunk = Math.max(200, Number(lf.chunkSize) || 800)
-  const name = String(onebot.selfNickname || lf.nodeName || '机器人').slice(0, 24)
-  const uin = String(onebot.selfId || '')
-  const nodes = splitLongText(text, { max: chunk }).map((t) => ({
-    type: 'node',
-    data: { uin, name, content: [{ type: 'text', data: { text: escapeCq(t) } }] },
-  }))
-  const guard = checkBeforeSend()
-  if (guard) await guard
-  try {
-    // 合并转发同样非幂等：retries:0（同一张卡片发两遍比发失败还糟）
-    const messageId = await onebot.sendForward(target, nodes, {
-      timeoutMs: Number(lf.timeoutMs) > 0 ? Number(lf.timeoutMs) : 180000,
-      retries: 0,
-    })
-    log.info(`[出站] 超长消息 ${text.length} 字 → 合并转发卡片 ${nodes.length} 节 (${target})`)
-    return { messageId, mode: 'forward' }
-  } catch (e) {
-    log.warn(`[出站] 合并转发卡片失败 (${target}): ${e.message} → 降级普通分段发送`)
-    const parts = splitLongText(text, { max: replyMaxLength })
-    let messageId = null
-    for (let i = 0; i < parts.length; i++) {
-      if (i > 0) await new Promise((r) => setTimeout(r, 500)) // 同一秒灌一堆像刷屏
-      const guard = checkBeforeSend()
-      if (guard) await guard
-      messageId = await onebot.sendMessage(target, escapeCq(parts[i]))
-    }
-    return { messageId, mode: 'forward-fallback' }
-  }
-}
-
-/**
  * 构造**唯一出站口** `deliver(target, text, opts)`，并在它身上挂两个东西：
  *   · `deliver.onDecorate(fn)` —— 插件挂出站装饰（契约 bot.onOutbound；例如主动接话轮守卫）
  *   · `deliver.media(target, cqBody, caption)` —— 带媒体 CQ 串的出站（契约 bot.sendMedia）
@@ -241,7 +204,7 @@ async function sendLongAsForward({ onebot, log, target, text, longForward, reply
  * ⚠️ ①② 顺序反了会出大事（自检逮到过）：先脱敏会把 `[AT:qq=123]` 的号码变成 [已隐去]，
  *   标记当场废掉 → @ 静默失效，而且只在非豁免会话里失效，极难发现。
  *
- * @param {{onebot: object, log?: object, adminQq?: number|string|null, longForward?: object, replyMaxLength?: number,
+ * @param {{onebot: object, log?: object, adminQq?: number|string|null, replyMaxLength?: number,
  *          onAfterSend?: Function, outboundHooks?: Function[], beforeSend?: Function}} cfg
   *   beforeSend(rec) —— 每次真实发送前的最终守卫（文本/媒体共用）；异常拒发，不能吞。
  *   onAfterSend(rec) —— 发送成功后的落点：留档 + ChatState.markSent 都收口在这儿
@@ -249,7 +212,7 @@ async function sendLongAsForward({ onebot, log, target, text, longForward, reply
  *   outboundHooks —— 宿主自己的出站钩子数组（与 deliver.onDecorate 同一个池子，便于宿主把
  *   `bot.onOutbound` 直接接进去；不传就内部自建）
  */
-export function createDeliver({ onebot, log = console, adminQq = null, longForward = {}, replyMaxLength = 3000, onAfterSend = null, outboundHooks = [], beforeSend = null }) {
+export function createDeliver({ onebot, log = console, adminQq = null, replyMaxLength = 3000, onAfterSend = null, outboundHooks = [], beforeSend = null }) {
   const hooks = outboundHooks
   const sentHooks = []
   async function afterSend(rec) {
@@ -298,32 +261,20 @@ export function createDeliver({ onebot, log = console, adminQq = null, longForwa
     }
     // 钩子可以显式拦下这一条（例：主动接话一轮最多 2 条）：抛错会被上面吞掉继续发，所以用标记位
     if (out.blocked) throw new Error(out.blockReason || '消息被出站钩子拦下')
-    // ④ 发送：超长走卡片 / 超上限报错 / 其余单条
-    const lf = longForward || {}
-    const forwardLimit = Number(lf.threshold) > 0 ? Number(lf.threshold) : replyMaxLength
-    // @/引用是挂在单条消息上的语义，卡片承载不了 —— 有 @ 或引用时保持普通发送（长文场景基本也用不到）
-    // out.noForward：主动接话轮等场景要求"不套卡片"（群友随口接一句不该甩一张卡片）
-    const wantForward = out.mode === 'forward'
-      || (lf.enabled !== false && out.text.length > forwardLimit && !out.ats.length && out.replyTo == null && out.noForward !== true)
-    if (!wantForward && out.text.length > replyMaxLength) {
-      throw new Error(`内容 ${out.text.length} 字超过上限 ${replyMaxLength} 字，请精简后再发`)
+    // ④ 发送：一次调用发一条；长内容由模型分成多次调用，单条超过上限则明确报错
+    if (out.text.length > replyMaxLength) {
+      throw new Error(`内容 ${out.text.length} 字超过上限 ${replyMaxLength} 字，请分成几条发送`)
     }
     let wire = ''
     let messageId = null
     let mode = out.replyTo != null ? 'reply' : (out.ats.length ? 'at' : 'plain')
-    if (wantForward) {
-      ({ messageId, mode } = await sendLongAsForward({ onebot, log, target: to, text: out.text, longForward: lf, replyMaxLength,
-        checkBeforeSend: () => beforeSend?.(out),
-      }))
-    } else {
-      wire = (out.replyTo != null ? `[CQ:reply,id=${out.replyTo}] ` : '')
-        + (out.ats.length ? out.ats.map((q) => `[CQ:at,qq=${q}]`).join(' ') + ' ' : '')
-        + escapeCq(out.text)
-      // 最终守卫 fail-closed；不能像装饰钩子一样吞掉异常后继续发送。
-      const guard = beforeSend?.(out)
-      if (guard) await guard
-      messageId = await onebot.sendMessage(to, wire)
-    }
+    wire = (out.replyTo != null ? `[CQ:reply,id=${out.replyTo}] ` : '')
+      + (out.ats.length ? out.ats.map((q) => `[CQ:at,qq=${q}]`).join(' ') + ' ' : '')
+      + escapeCq(out.text)
+    // 最终守卫 fail-closed；不能像装饰钩子一样吞掉异常后继续发送。
+    const guard = beforeSend?.(out)
+    if (guard) await guard
+    messageId = await onebot.sendMessage(to, wire)
     const rec = { target: to, text: out.text, ats: out.ats, replyTo: out.replyTo, mode, messageId, hits: safe.hits, wire, turnCtx: out.turnCtx }
     // 每条成功出站都留一行 —— 外部脚本/控制台靠它统计出站量，别改静默
     log.info(`[出站] 发送 ${to} (id=${messageId ?? '?'}, ${out.text.length} 字, ${mode}${safe.hits.length ? ', 脱敏 ' + safe.hits.join('/') : ''})`)
@@ -371,12 +322,11 @@ export function createDeliver({ onebot, log = console, adminQq = null, longForwa
   }
 
   /**
-   * 配置热更新（宿主 reloadConfig 用）：脱敏豁免的主人 QQ / 长文卡片阈值 / 单条上限。
+   * 配置热更新（宿主 reloadConfig 用）：脱敏豁免的主人 QQ / 单条上限。
    * 引用不由内核自动添加或删除；需要引用时由调用方显式传入 replyTo。
    */
-  deliver.configure = ({ adminQq: nextAdminQq, longForward: nextLongForward, replyMaxLength: nextReplyMaxLength } = {}) => {
+  deliver.configure = ({ adminQq: nextAdminQq, replyMaxLength: nextReplyMaxLength } = {}) => {
     if (nextAdminQq !== undefined) adminQq = nextAdminQq
-    if (nextLongForward !== undefined) longForward = nextLongForward
     if (nextReplyMaxLength !== undefined) replyMaxLength = nextReplyMaxLength
   }
 

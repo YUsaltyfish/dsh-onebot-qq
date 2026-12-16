@@ -254,8 +254,8 @@ export default {
         ev.historyBlock = `[群历史: 请求最近 ${n} 条，可读 ${selected.length} 条(旧→新; 来自 OneBot get_group_msg_history)]\n${block}`
         ev.text = extra // 正题交回正文，命令本身别再进 prompt
         ev.hint.push(extra
-          ? '[主人命令] 回答本条消息中的要求；群历史仅作参考。'
-          : '[主人命令] 简述群聊重点，并指出有没有需要回应的事。')
+          ? '[群历史请求] 回答本条消息中的要求；以下是群历史。'
+          : '[群历史请求] 以下是群历史。')
         // ⚠️ 命令跑在 intercept 阶段（早于 wake），不补 wake 的话群里没 @ 的 /history 会被当闲聊丢掉；
         //    这里的语义就是"立刻交给模型"，所以补一个显式唤醒标记（私聊按 private）。
         ev.wake ||= { kind: ev.isGroup ? 'at' : 'private' }

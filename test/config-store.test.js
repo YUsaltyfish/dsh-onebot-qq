@@ -47,6 +47,8 @@ test('defaultConfig：v2 结构、adminQq=0、不含私有路径/真实号码', 
   assert.equal(cfg.pacing.reply.sensitivity, undefined)
   assert.equal(cfg.pacing.reply.weights, undefined)
   assert.equal(cfg.pacing.reply.topicMinMsgs, undefined)
+  assert.equal(cfg.outbound.longForwardThreshold, undefined)
+  assert.equal(cfg.outbound.longForwardChunkSize, undefined)
   assert.equal(cfg.dsh.sessionsFile, 'state/sessions.json')
   assert.equal(cfg.archive.dir, 'logs/qq_chat')
   assert.equal(cfg.toolPrefix, 'mcp__qq__')
@@ -87,6 +89,23 @@ test('loadConfig：移除旧主动接话评分配置并保留调度参数', () =
   assert.equal(loaded.raw.pacing.reply.topicWindowMs, 420000)
   const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
   for (const key of ['sensitivity', 'topicMinMsgs', 'weights']) assert.equal(onDisk.pacing.reply[key], undefined)
+})
+
+test('loadConfig：移除已退役的长文卡片配置，保留单条上限', () => {
+  const dir = tmpDir('prune-long-forward')
+  const raw = defaultConfig()
+  raw.outbound.longForwardThreshold = 400
+  raw.outbound.longForwardChunkSize = 800
+  raw.outbound.replyMaxLength = 2800
+  const file = path.join(dir, 'config.json')
+  fs.writeFileSync(file, JSON.stringify(raw, null, 2))
+  const loaded = loadConfig({ dataDir: dir })
+  assert.equal(loaded.raw.outbound.longForwardThreshold, undefined)
+  assert.equal(loaded.raw.outbound.longForwardChunkSize, undefined)
+  assert.equal(loaded.raw.outbound.replyMaxLength, 2800)
+  const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(onDisk.outbound.longForwardThreshold, undefined)
+  assert.equal(onDisk.outbound.longForwardChunkSize, undefined)
 })
 
 test('deepMerge：对象深合并、数组/标量整体覆盖', () => {
@@ -132,8 +151,8 @@ test('migrateLegacyConfig：旧 bridge 段 → v2（字段名与单位换算）'
   assert.equal(cfg.dsh.sessionsFile, 'state/sessions.json')
   assert.equal(cfg.outbound.replyMaxLength, 2500)
   assert.equal(cfg.outbound.quoteAfterMsgs, undefined, '退役的自动引用门槛不迁入')
-  assert.equal(cfg.outbound.longForwardThreshold, 500)
-  assert.equal(cfg.outbound.longForwardChunkSize, 900)
+  assert.equal(cfg.outbound.longForwardThreshold, undefined, '退役的长文卡片阈值不迁入')
+  assert.equal(cfg.outbound.longForwardChunkSize, undefined, '退役的长文卡片分片不迁入')
   assert.equal(cfg.archive.dir, 'logs/qq_chat')
   assert.equal(cfg.pacing.reply.enabled, true)
   assert.equal(cfg.pacing.reply.hourlyMax, undefined)

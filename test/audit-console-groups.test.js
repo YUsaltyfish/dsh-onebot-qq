@@ -43,11 +43,12 @@ test('消息设置：原回话细节 4 项 + 合批 3 项都在同一页（旧 5
   const schema = await schemaOf(t)
   const keys = schema.controls.filter((c) => c.group === '消息设置').map((c) => c.key)
   for (const k of [
-    'outbound.replyMaxLength', 'outbound.longForwardThreshold', 'outbound.longForwardChunkSize',
+    'outbound.replyMaxLength',
     'pacing.merge.enabled', 'pacing.merge.waitMs', 'pacing.merge.loadImages',
   ]) assert.ok(keys.includes(k), `消息设置应含 ${k}`)
   for (const gone of ['pacing.merge.windowMs', 'pacing.merge.windowActiveMs', 'pacing.merge.activeGapMs',
-    'pacing.merge.maxWaitMs', 'pacing.merge.skipIfSlowMs']) {
+    'pacing.merge.maxWaitMs', 'pacing.merge.skipIfSlowMs',
+    'outbound.longForwardThreshold', 'outbound.longForwardChunkSize']) {
     assert.equal(keys.includes(gone), false, `旧键 ${gone} 不应再出现`)
   }
 })

@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# 示例 Agent preset：QQ 聊天线（纯聊天 + 联网，裁掉文件/任务/技能/控制类工具）。
+# 示例 Agent preset：QQ 聊天线（完整 DSH 工具面 + QQ 工具）。
 #
 # ⚠️ 正常安装**不需要**手动复制这个文件：dsh-onebot-qq 的 bundle patch（cordis.patch.yml）
 #    已经随包声明了同名的 `qq-chat` preset，安装插件即注册、默认启用。
@@ -8,7 +8,8 @@
 # 用法（手动场景）：复制进 `$DSH_HOME/profiles/<profile>/cordis.patch.yml`，重启 DSH；
 #   然后在实例 config.json 把 `dsh.agentPreset` 填成 `qq-chat`（或控制台切换）。
 #
-# ⚠️ 本示例把 shell 两个平台都裁掉（纯聊天不需要）；name 必须是 DSH 包里存在的插件名。
+# 本 preset 与 DSH standard 对齐：保留 shell / 文件 / 搜索 / 任务 / 技能 / 子代理等全部原生工具；
+# 上下文压缩沿用 QQ 线的阈值。name 必须是 DSH 包里存在的插件名。
 # ─────────────────────────────────────────────────────────────────────────────
 - insert:
     - id: preset-qq-chat
@@ -16,73 +17,66 @@
       config:
         id: qq-chat
         name: QQ 聊天
-        description: 只保留聊天、联网与上下文压缩；文件/任务/技能/提问卡/插件管理类工具全部裁掉。
+        description: QQ 聊天线：与 DSH 标准 preset 等价的完整工具面（shell / 文件 / 联网 / 任务 / 技能 / 子代理等）+ QQ 工具。
         order: 50
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |-
-                You are a QQ chat assistant. Reply naturally and briefly in the language of the incoming message.
-                要让 QQ 用户收到文字，调用对应的 mcp__qq__ 工具；主动聊天候选没有合适内容时可以不发送。
+                You are a QQ chat assistant with the full DSH toolset.
+                要让 QQ 用户收到文字，调用对应的 mcp__qq__ 工具；不调用发送工具就是不回复。
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
               maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
-
-          # ── shell：两个平台都裁掉（纯聊天不需要；要留一个就按平台写 !!js 条件）──
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
-            disabled: true
+            disabled: !!js process.platform === 'win32'
           - id: tool-pwsh
             name: '@deepseek-ai/dsh-tool-pwsh'
-            disabled: true
-
-          # ── 裁掉的工具：文件 / 搜索 / 任务 / 技能 / 交互卡片 / 插件管理 ──
+            disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
-            disabled: true
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
-            disabled: true
+            config:
+              sampleOverCapGlobResults: false
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
-            disabled: true
           - id: tool-schedule
             name: '@deepseek-ai/dsh-tool-schedule'
-            disabled: true
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
-            disabled: true
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
-            disabled: true
-          - id: tool-ask-user
-            name: '@deepseek-ai/dsh-tool-ask-user'
-            disabled: true
-          - id: tool-todo
-            name: '@deepseek-ai/dsh-tool-todo'
-            disabled: true
-          - id: present
-            name: '@deepseek-ai/dsh-tool-present'
-            disabled: true
-          - id: tool-plugin-manager
-            name: '@deepseek-ai/dsh-plugin-manager/tools'
-            disabled: true
-          - id: tool-plugin-market
-            name: '@deepseek-ai/dsh-plugin-market/tools'
-            disabled: true
-
-          # ── 联网：搜索/抓取（QQ 线查资料只靠它）──
-          - id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
             config:
-              fetch: true
-              searchTimeoutMs: 60000
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
 
-          # ── 上下文压缩：QQ 线会话长，压缩阈值调低、保留量调小 ──
+                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
           - id: compaction
             name: cordis:group
             group: true
@@ -103,3 +97,54 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: true

@@ -321,7 +321,7 @@ export async function apply(ctx, bundleConfig = {}) {
     log.warn(`默认人设投递失败：${e.message}`)
   }
   // ── 内置 preset「qq-chat」：随包声明（cordis.patch.yml 的 preset-qq-chat 行）──
-  // 安装插件即声明；配置里没手动填 preset 时自动启用它（纯聊天 + 联网，已裁掉 shell / 文件工具）。
+  // 安装插件即声明；配置里没手动填 preset 时自动启用它（完整 DSH 工具面 + QQ 工具）。
   // 宿主还没有 agentPresets 服务（启动早期 / 测试夹具）时只把 exists 置 null，不阻断激活。
   const presetStatus = { id: 'qq-chat', exists: null }
   const listPresetIds = async () => {
@@ -341,7 +341,7 @@ export async function apply(ctx, bundleConfig = {}) {
       if (presetStatus.exists && !String(runtime?.dsh?.agentPreset || '').trim()) {
         runtime.dsh.agentPreset = presetStatus.id
         if (raw?.dsh) raw.dsh.agentPreset = presetStatus.id
-        log.info(`QQ 线启用内置 preset「${presetStatus.id}」（纯聊天 + 联网；已裁掉 shell / 文件工具）`)
+        log.info(`QQ 线启用内置 preset「${presetStatus.id}」（完整 DSH 工具面 + QQ 工具）`)
         // 落盘（带 .bak-console 备份）：否则控制台面板读磁盘会显示为空，用户以为没生效
         try { saveConfig(configPath, raw) } catch (e) { log.warn(`写回内置 preset 失败（下次启动会自动重试）: ${e.message}`) }
       }
@@ -351,10 +351,10 @@ export async function apply(ctx, bundleConfig = {}) {
     }
   }
   await syncPresetDefault()
-  // 安全提示：既没配 preset、内置 qq-chat 又不可用 → 会继承 profile 默认工具面（可能含 bash/文件写入）
+  // 既没配 preset、内置 qq-chat 也不可用 → 使用 profile 的默认 preset（工具面由 profile 决定）。
   if (configReady && !String(runtime.dsh?.agentPreset || '').trim()) {
     log.warn('未配置 dsh.agentPreset 且内置「qq-chat」不可用：QQ 线将使用 DSH profile 的默认 preset'
-      + '（工具面可能包含 bash/文件写入等）。请在 config.json 的 dsh.agentPreset 填一个已存在的 preset（控制台没有这个字段）。')
+      + '（工具面由 profile 决定）。请在 config.json 的 dsh.agentPreset 填一个已存在的 preset（控制台没有这个字段）。')
   }
 
   // ── 3. 临时目录（入站图 / 生图快照；用后 best-effort 清理）────────
@@ -533,11 +533,6 @@ export async function apply(ctx, bundleConfig = {}) {
       if (turnCtx?.resetSignal?.aborted || inboundEvent.getStore()?._scratch?.resetSignal?.aborted) throw new Error('QQ 会话已重置')
       if (quietBlocksTurn(turnCtx ?? kernel.activeTurns.get(rec.target))) throw new Error('主动消息处于免打扰时段')
     },
-    longForward: {
-      threshold: runtime.outbound?.longForwardThreshold ?? 400,
-      chunkSize: runtime.outbound?.longForwardChunkSize ?? 800,
-      nodeName: runtime.outbound?.nodeName ?? '',
-    },
     replyMaxLength: runtime.outbound?.replyMaxLength ?? 3000,
     outboundHooks,
     onAfterSend: (rec) => {
@@ -569,7 +564,7 @@ export async function apply(ctx, bundleConfig = {}) {
   kernel.sendMedia = (target, cqBody, caption = '') => deliver.media(target, cqBody, caption)
 
   // ── 内置出站钩子：主动接话轮的硬约束（代码强制，不靠提示词）──
-  // 不替模型添加 @；不套长文卡片。模型明确给出的引用保留，不自动增删。
+  // 不替模型添加 @；模型明确给出的引用保留，不自动增删。
   deliver.onDecorate((out) => {
     const turnCtx = out.turnCtx ?? kernel.activeTurns.get(out.target) ?? null
     const kind = turnCtx?.wakeKind
@@ -583,7 +578,6 @@ export async function apply(ctx, bundleConfig = {}) {
       log.info(`[主动接话] 丢掉 @（${out.target}）：主动接话不替模型点名`)
     }
     out.ats = []
-    out.noForward = true
     const maxChars = Number(pacing.config?.reply?.maxChars) || 120
     if (out.text.length > maxChars) {
       log.warn(`[主动接话] 超出建议字数 ${out.text.length}/${maxChars} 字（照发，不截断）`)
@@ -667,9 +661,10 @@ export async function apply(ctx, bundleConfig = {}) {
   kernel.toolDefs.set('send_message', {
     pluginId: 'kernel',
     description:
-      '把一条文本消息发到 QQ（群或私聊）。这是给 QQ 用户回话的唯一正确方式：不要在正文里写要发的内容，直接调用本工具。'
-      + 'target 用会话开头提示里的 [QQ会话 <target>] 原样传入；要引用消息时显式传 reply_to，不引用时省略或传 0；内容会被网关强制脱敏并限长。'
-      + '需要发送表情时，可在 sticker 参数里给出心情或关键词；不需要时省略。',
+        '把一条文本消息发到 QQ（群或私聊）。这是给 QQ 用户回话的唯一正确方式：不要在正文里写要发的内容，直接调用本工具。'
+        + 'target 用会话开头提示里的 [QQ会话 <target>] 原样传入；要引用消息时显式传 reply_to，不引用时省略或传 0；内容会被网关强制脱敏并限长。'
+        + '长内容可分成几条、分多次调用本工具，每条短一些更像日常 QQ 聊天；一轮通常 1～3 条就够，不要连续刷屏或重复发相同内容。'
+        + '需要发送表情时，可在 sticker 参数里给出心情或关键词；不需要时省略。',
     parameters: {
       target: { type: 'string', required: true, description: '会话目标，形如 group:123456 或 private:123456' },
       text: { type: 'string', required: true, description: '要发送的纯文本内容' },
@@ -1766,11 +1761,6 @@ export async function apply(ctx, bundleConfig = {}) {
     pacing.apply(runtime.pacing)
     deliver.configure({
       adminQq: kernel.adminQq,
-      longForward: {
-        threshold: runtime.outbound?.longForwardThreshold ?? 400,
-        chunkSize: runtime.outbound?.longForwardChunkSize ?? 800,
-        nodeName: runtime.outbound?.nodeName ?? '',
-      },
       replyMaxLength: runtime.outbound?.replyMaxLength ?? 3000,
     })
     replaceInPlace(archiveCfg, runtime.archive || {})
@@ -1927,7 +1917,7 @@ export async function apply(ctx, bundleConfig = {}) {
   kernel.checkAgentPreset = async () => {
     const name = String(runtime?.dsh?.agentPreset || '').trim()
     if (!name) {
-      return { ok: true, mode: 'default', name: '', exists: true, presets: [], detail: '未指定 preset，使用 DSH 默认' }
+      return { ok: true, mode: 'default', name: '', exists: true, presets: [], detail: '未指定 preset，使用 DSH 默认（工具面由 profile 决定）' }
     }
     const ids = await listPresetIds().catch(() => null)
     if (ids === null) {
@@ -1970,9 +1960,9 @@ export async function apply(ctx, bundleConfig = {}) {
     // tools 是 ctx 上的属性服务（不走 ctx.get），单独判
     add('tools', Boolean(ctx?.tools), true, ctx?.tools ? '已就绪' : '宿主未提供',
       '原生 qq 工具注册面；缺少则模型看不到 mcp__qq__*（profile 加载 dsh-base 后重启 DSH）')
-    // ② 可选：工作区 / preset 注册表（决定「单开工作区」「纯聊天 preset」是否生效）
+    // ② 可选：工作区 / preset 注册表（决定「单开工作区」「内置 QQ preset」是否生效）
     need('workspaceRegistry', false, '缺少只影响会话归组，收发不受影响（profile 加 @deepseek-ai/dsh-workspace）')
-    need('agentPresets', false, '缺少 = 内置纯聊天 preset 不生效（profile 加 @deepseek-ai/dsh-agent-preset-registry）')
+    need('agentPresets', false, '缺少 = 内置 QQ preset 不生效（profile 加 @deepseek-ai/dsh-agent-preset-registry）')
 
     // ③ 插件自己的自举结果
     const presetIds = await listPresetIds().catch(() => null)
@@ -1981,7 +1971,7 @@ export async function apply(ctx, bundleConfig = {}) {
       builtinOk === null ? '无法校验（宿主无 agentPresets）' : builtinOk ? '已注册' : '未注册',
       builtinOk === false
         ? '确认插件按 bundle 安装（cordis.patch.yml 被应用），否则手动合并 examples/presets/qq-chat.patch.yml 后重启'
-        : '内置纯聊天 preset（纯聊天 + 联网，裁掉 shell / 文件工具）')
+        : '内置 QQ preset（完整 DSH 工具面 + QQ 工具）')
     add('qqWorkspace', Boolean(kernel.qqWorkspace?.id), false,
       kernel.qqWorkspace ? `${kernel.qqWorkspace.title}（${kernel.qqWorkspace.path}）` : '未创建',
       kernel.qqWorkspace ? 'QQ 聊天工作区，QQ 会话都归这里' : '点控制台「运维 → 📁 检查 / 创建 QQ 工作区」；仍失败看日志')

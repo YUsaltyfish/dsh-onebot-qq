@@ -192,11 +192,11 @@ function checkDsh(kernel) {
 async function checkAgentPreset(kernel, runtime) {
   const configured = toStr(runtime?.dsh?.agentPreset)
   if (typeof kernel?.checkAgentPreset !== 'function') {
-    // 老内核：只展示配置值，无法校验存在性 → 仍算通过（降级）；空值仍提示工具面风险
+    // 老内核：只展示配置值，无法校验存在性 → 仍算通过（降级）
     return makeCheck(
-      'agentPreset', 'Agent 预设', true, Boolean(configured),
-      configured ? `已配置 "${configured}"（内核未提供校验能力，未验证存在性）` : '未指定 preset：QQ 线会继承 DSH profile 默认工具面',
-      configured ? '' : '建议安装 qq-chat 示例 preset 并在控制台填写（或确认默认工具面可接受）',
+      'agentPreset', 'Agent 预设', true, true,
+      configured ? `已配置 "${configured}"（内核未提供校验能力，未验证存在性）` : '未指定 preset：QQ 线使用 DSH profile 默认工具面',
+      configured ? '' : '如需固定使用内置完整工具面，可在 config.json 的 dsh.agentPreset 填 qq-chat',
     )
   }
   const r = await safeAsync(() => kernel.checkAgentPreset(), null)
@@ -204,12 +204,10 @@ async function checkAgentPreset(kernel, runtime) {
     return makeCheck('agentPreset', 'Agent 预设', true, false, 'preset 校验调用失败（内核异常）', '重启 dsh-web；或把 config.json 的 dsh.agentPreset 清空，用 DSH 默认')
   }
   if (r.mode === 'default' || !toStr(r.name)) {
-    // 空 preset ≠ 安全默认：QQ 线会继承 DSH profile 默认工具面（可能含 bash/文件写入）
     return makeCheck(
-      'agentPreset', 'Agent 预设', true, false,
-      '未指定 preset：QQ 线将继承 DSH profile 的默认工具面（可能包含 bash/文件写入等）',
-      '建议在 profile 里安装 qq-chat 示例 preset（examples/presets/qq-chat.patch.yml），'
-        + '然后把 config.json 的 dsh.agentPreset 填成它（控制台没有这个字段，改完重启 dsh-web）；只自用且信任群成员时可忽略',
+      'agentPreset', 'Agent 预设', true, true,
+      '未指定 preset：QQ 线使用 DSH profile 的默认工具面',
+      '如需固定使用内置完整工具面，可在 config.json 的 dsh.agentPreset 填 qq-chat（控制台没有这个字段，改完重启 dsh-web）',
     )
   }
   const name = toStr(r.name)

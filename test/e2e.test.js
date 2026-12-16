@@ -39,7 +39,7 @@ function writeInstanceConfig(dataDir, onebotUrls, overrides = {}) {
       httpToken: '',
     },
     dsh: { agentPreset: '', qqWorkspacePath: 'workspace', sessionsFile: 'state/sessions.json' },
-    outbound: { replyMaxLength: 3000, longForwardThreshold: 400, longForwardChunkSize: 800, quoteAfterMsgs: 3 },
+    outbound: { replyMaxLength: 3000, quoteAfterMsgs: 3 },
     archive: { enabled: false, dir: 'logs/qq_chat' },
     toolPrefix: 'mcp__qq__',
     plugins: {},

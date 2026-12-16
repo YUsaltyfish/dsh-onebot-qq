@@ -78,7 +78,7 @@ test('1. 全量装配：9 子插件 + 9 原生工具 + 8 命令 + 单例（重�
   assert.equal(h.ctx.get('qqBot')?.kernel, h.kernel, '重复 apply 复用同一 kernel（单例）')
 })
 
-test('2. 唯一出站口 deliver：先抽 [AT:] 再六项脱敏；主人私聊豁免；长文卡片失败降级', async (t) => {
+test('2. 唯一出站口 deliver：先抽 [AT:] 再六项脱敏；主人私聊豁免；长文按普通消息发送', async (t) => {
   const h = await bootKernel({ config: { pacing: { merge: { enabled: false } } } })
   t.after(() => h.dispose())
   h.kernel.onebot.resolveMemberByName = async (_gid, name) => (name === '奶茶' ? 123456789 : null)
@@ -98,12 +98,8 @@ test('2. 唯一出站口 deliver：先抽 [AT:] 再六项脱敏；主人私聊�
 
   const longText = '这是一段测试长文，用来验证超过阈值时自动打包为合并转发卡片。'.repeat(16)
   const r3 = await h.kernel.deliver(`group:${GROUP_ID}`, longText)
-  assert.equal(r3.mode, 'forward', '超阈值走合并转发卡片')
-  h.kernel.onebot.sendForward = async () => {
-    throw new Error('mock forward error')
-  }
-  const r4 = await h.kernel.deliver(`group:${GROUP_ID}`, longText)
-  assert.equal(r4.mode, 'forward-fallback', '卡片失败降级普通分段')
+  assert.equal(r3.mode, 'plain', '长文不再自动套卡片')
+  assert.equal(h.sent.at(-1).kind, 'msg', '按普通消息发出')
 })
 
 test('3. 入站协调：黑名单拦截不写留档；纯 @ 只开一轮；/help 零 token', async (t) => {

@@ -550,21 +550,20 @@ export function buildPromptText(ev, opts = {}) {
   const chatTag = greeted
     ? `[本条消息ID ${ev.messageId ?? '-'}]`
     : `[QQ会话 ${ev.chatKey}｜本条消息ID ${ev.messageId ?? '-'}]`
-  const head = `[QQ线:要向对方发送文字时调用 send_message；主动候选可静默] ${chatTag} `
+  const head = `[QQ线:发文字需调用 send_message] ${chatTag} `
   const { silenceMs = 0, unanswered = 0 } = ev._scratch?.proactiveContext ?? {}
   const maxChars = Number(opts.proactiveMaxChars)
   const lengthHint = maxChars > 0 ? `单条尽量不超过 ${maxChars} 字。` : ''
   const canSkip = `${lengthHint}没合适的话可以不发。`
-  // 唤醒标记：关键词/接续/主动接话各自一句短标记（完整口吻规则在 QQ 线的 CLAUDE.local.md，别在这儿堆）
+  // 唤醒标记：关键词/接续/主动接话各自一句短标记（标记说明在 QQ 线的 CLAUDE.local.md）
   const wakeMark = ev.wake?.kind === 'keyword' ? `[关键词:${ev.wake.keyword}] `
     : ev.wake?.kind === 'monitor' ? '[消息监测命中:以下是群友的真实消息,按对应规则提示处理] '
       : ev.wake?.kind === 'followup' ? '[接上条] '
       : ev.wake?.kind === 'proactive' ? (ev.isGroup
-        ? `[主动接话候选:${ev.wake.reason === 'silence' ? '群里安静一会儿了，可以起个话头或接上一个话题。' : '没人叫你，根据群聊上下文自行判断是否接话。'}${canSkip}] `
-        : `[私聊主动候选:这是系统发起的联系机会，不是对方发言。不确定对方是否在线，也别催回复。`
-          + `静默时长 silenceMs=${Math.max(0, Number(silenceMs) || 0)}，未获回应次数 unanswered=${Math.max(0, Number(unanswered) || 0)}。`
-          + `未回不等于冷落，按人设和已有关系自然接续或另起话题。${canSkip}] `)
-        : ev.wake?.kind === 'continuation' ? `[续聊候选:刚才叫你的群友又发了消息。判断这句是否在接着和你说话，若在和别人聊就静默。需要区分对象时可引用本条消息。${canSkip}] `
+        ? `[主动接话候选:${ev.wake.reason === 'silence' ? '群里安静了一会儿。' : '群里正在聊天。'}${canSkip}] `
+        : `[私聊主动候选:这是系统发起的联系机会，不是对方发言。`
+          + `静默时长 silenceMs=${Math.max(0, Number(silenceMs) || 0)}，未获回应次数 unanswered=${Math.max(0, Number(unanswered) || 0)}。${canSkip}] `)
+        : ev.wake?.kind === 'continuation' ? `[续聊候选:刚才叫你的群友又发了消息。${canSkip}] `
           : ev.wake?.kind === 'welcome' ? '[入群欢迎轮:这是系统的入群通知,不是群友发言;按下面提示发欢迎语] ' : ''
   // 群里必须带说话人+QQ：同名/近名的人靠号码才能分开（否则会把 A 说的话安到 B 头上）
   // 主动接话轮/入群欢迎轮的"触发"不是某个人发的消息 → 不挂说话人前缀，避免凭空出现一个空名字

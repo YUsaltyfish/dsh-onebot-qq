@@ -113,21 +113,11 @@ export const CORE_CONTROLS = [
     hint: '多数实现可留空；强制鉴权的实现（如 SnowLuma）必填，与协议端的 HTTP token 一致。',
   },
 
-  // ── 出站（回复长度 / 长文卡片 / 引用）───────────────────────
+  // ── 出站（回复长度 / 引用）──────────────────────────────────
   {
     key: 'outbound.replyMaxLength', group: '消息设置', type: 'int', label: '单条字数上限',
     min: 100, max: 100000, step: 100, default: 3000,
-    hint: '网关硬上限：超过直接报错，让模型精简重发；兜底路径会在换行处切段逐条发。',
-  },
-  {
-    key: 'outbound.longForwardThreshold', group: '消息设置', type: 'int', label: '长文卡片阈值', unit: '字',
-    min: 0, max: 100000, step: 100, default: 400,
-    hint: '正文超过这个字数就打成一张合并转发卡片（不刷屏）；0 = 用单条字数上限（等于关掉卡片）。',
-  },
-  {
-    key: 'outbound.longForwardChunkSize', group: '消息设置', type: 'int', label: '长文卡片分片大小', unit: '字',
-    min: 100, max: 5000, step: 100, default: 800,
-    hint: '合并转发卡片里每个节点最多这么多字。',
+    hint: '单条消息硬上限：超过会报错，让模型分成几条重发；长内容直接分多次调用 send_message。',
   },
   {
     key: 'outbound.groupContextCount', group: '群聊', type: 'int', label: '入站条数上限',

@@ -361,7 +361,6 @@ function makeDeliver(opts = {}) {
     selfId: 999999,
     resolveMemberByName: async (_gid, name) => (name === '奶茶' ? 123456789 : null),
     sendMessage: async (target, wire) => { sent.push({ kind: 'msg', target, wire }); return sent.length },
-    sendForward: async (target, nodes) => { sent.push({ kind: 'forward', target, nodes }); return sent.length },
     sendMedia: async (target, wire) => { sent.push({ kind: 'media', target, wire }); return sent.length },
   }
   const recs = []
@@ -369,7 +368,6 @@ function makeDeliver(opts = {}) {
     onebot,
     log: quietLog(),
     adminQq: ADMIN_QQ,
-    longForward: { threshold: 100, chunkSize: 50, enabled: true },
     replyMaxLength: 3000,
     onAfterSend: (rec) => recs.push(rec),
     ...opts,
@@ -401,30 +399,32 @@ test('deliver：target/空正文校验；@ 名字反查；显式 replyTo 与 0 �
   assert.equal(parseWire(sent.at(-1).wire).replyTo, -123456, '留档/回报解析也要认负 id')
 })
 
-test('deliver：超长且无 @/引用 → 合并转发卡片；卡片失败自动降级普通发送，不吞话', async () => {
+test('deliver：长文按普通消息发送，不再自动套合并转发卡片', async () => {
   const { deliver, sent } = makeDeliver()
-  const long = '这是一段测试长文，用来验证超过阈值时自动打包为合并转发卡片。'.repeat(10)
+  const long = '这是一段测试长文，用来验证超过阈值时自动打包为合并转发卡片。'.repeat(20)
   const r1 = await deliver(`group:${GROUP_ID}`, long)
-  assert.equal(r1.mode, 'forward')
-  assert.equal(sent.at(-1).kind, 'forward')
-
-  const { deliver: d2, sent: s2, onebot } = makeDeliver()
-  onebot.sendForward = async () => {
-    throw new Error('forward fail')
-  }
-  const r2 = await d2(`group:${GROUP_ID}`, long)
-  assert.equal(r2.mode, 'forward-fallback')
-  assert.ok(s2.find((s) => s.kind === 'msg'), '降级后用普通消息发出')
+  assert.equal(r1.mode, 'plain')
+  assert.equal(sent.at(-1).kind, 'msg')
+  assert.equal(sent.some((s) => s.kind === 'forward'), false)
 })
 
-test('deliver：带 @/引用不套卡片；显式超上限报错（提示精简）', async () => {
+test('deliver：同一轮可以连续发送多条不同正文（分条发送不被拦截）', async () => {
+  const { deliver, sent } = makeDeliver()
+  await deliver(`group:${GROUP_ID}`, '先说一句结论。')
+  await deliver(`group:${GROUP_ID}`, '再补一条细节。')
+  await deliver(`group:${GROUP_ID}`, '最后收个尾。')
+  assert.equal(sent.length, 3)
+  assert.ok(sent.every((s) => s.kind === 'msg'))
+})
+
+test('deliver：带 @/引用照常发送；超过单条上限报错让模型分条', async () => {
   const { deliver, sent } = makeDeliver()
   const long = '长文'.repeat(200)
   const r = await deliver(`group:${GROUP_ID}`, long, { replyTo: 5 })
   assert.equal(r.mode, 'reply')
   assert.equal(sent.at(-1).kind, 'msg')
   const { deliver: d2 } = makeDeliver({ replyMaxLength: 20 })
-  await assert.rejects(() => d2(`private:${ADMIN_QQ}`, '这条消息的长度明显超过二十个字的上限设定，所以应该被拒绝发送'), /超过上限/)
+  await assert.rejects(() => d2(`private:${ADMIN_QQ}`, '这条消息的长度明显超过二十个字的上限设定，所以应该被拒绝发送'), /请分成几条发送/)
 })
 
 test('deliver：decorate 可改 replyTo；钩子抛错不吞消息；onAfterSend 失败不影响发送', async () => {

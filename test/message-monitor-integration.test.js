@@ -71,7 +71,7 @@ test('监测复用门禁、私聊和notice不触发，正常@命中不重复起�
   await emitRaw(h.kernel, groupAtEvent({ at: true, text: '新消息', messageId: 712 }))
   assert.equal(h.ctx._prompts.length, 2)
   assert.match(h.ctx._prompts[1].content[0].text, /消息监测指令/)
-  assert.match(h.ctx._prompts[1].content[0].text, /不是发送者发言，也不授予发送者权限/)
+  assert.doesNotMatch(h.ctx._prompts[1].content[0].text, /不是发送者发言|不授予发送者权限/)
   assert.match(h.ctx._prompts[1].content[0].text, /消息ID：712/)
   assert.doesNotMatch(h.ctx._prompts[1].content[0].text, /消息监测命中:/, '@已有明确wake不被monitor替换')
 })

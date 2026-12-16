@@ -5,7 +5,7 @@
  *   1. 插件启动（= 安装后第一次加载）就按 dsh.qqWorkspacePath 创建「QQ 聊天」工作区；
  *   2. 已有同路径工作区时复用，绝不重复创建；
  *   3. 之后每条 QQ 线建会话都挂在这个工作区里（GUI 侧栏分组，不再落「未分组」）；
- *   4. 配置里没写 dsh.agentPreset 时，内置 qq-chat 存在就自动启用（纯聊天 + 联网，无 shell/文件工具）；
+ *   4. 配置里没写 dsh.agentPreset 时，内置 qq-chat 存在就自动启用（完整 DSH 工具面 + QQ 工具）；
  *   5. 宿主缺 workspaceRegistry / agentPresets 时降级不崩（会话退回 cwd 建）。
  */
 import { test } from 'node:test'
@@ -30,6 +30,32 @@ test('默认配置：preset = qq-chat，工作区名称 = 「QQ 聊天」', () =
   assert.equal(cfg.dsh.agentPreset, 'qq-chat')
   assert.equal(cfg.dsh.workspaceTitle, 'QQ 聊天')
   assert.equal(cfg.dsh.qqWorkspacePath, 'workspace')
+})
+
+test('内置 qq-chat 与示例 preset 都保留完整 DSH 工具面，不再裁剪 shell/文件/子代理', () => {
+  const files = [
+    ['内置 bundle', fs.readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')],
+    ['示例', fs.readFileSync(new URL('../examples/presets/qq-chat.patch.yml', import.meta.url), 'utf8')],
+  ]
+  const expected = [
+    'tool-bash', 'tool-pwsh', 'tool-fs', 'tool-fs-search', 'tool-jobs', 'tool-schedule',
+    'skill-filesystem', 'tool-skill', 'tool-goal', 'tool-ask-user', 'tool-todo', 'tool-web',
+    'tool-cordis', 'present', 'tool-document', 'tool-plugin-manager', 'delegation',
+    'tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'tool-workflow',
+    'plan-mode',
+  ]
+  for (const [label, text] of files) {
+    assert.ok(text.includes('id: preset-qq-chat'), `${label} 应声明 preset-qq-chat`)
+    for (const id of expected) assert.ok(text.includes(`id: ${id}\n`), `${label} 应包含 ${id}`)
+    for (const id of ['tool-bash', 'tool-pwsh', 'tool-fs', 'tool-fs-search', 'tool-jobs', 'tool-skill', 'tool-web', 'present', 'tool-cordis', 'tool-document']) {
+      const start = text.indexOf(`- id: ${id}\n`)
+      assert.ok(start >= 0, `${label} 缺少 ${id}`)
+      const next = text.indexOf('\n          - id:', start + 1)
+      const block = text.slice(start, next < 0 ? undefined : next)
+      assert.doesNotMatch(block, /^            disabled:\s*true\s*$/m, `${label} 的 ${id} 不应被禁用`)
+    }
+    assert.doesNotMatch(text, /^\s*name:\s*['"]?dsh-onebot-qq-opsgate/m, `${label} 不应再自带 opsgate 工具门`)
+  }
 })
 
 test('工作区自举：没有已注册工作区时按路径创建「QQ 聊天」（幂等）', async (t) => {

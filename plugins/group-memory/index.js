@@ -206,14 +206,12 @@ export default {
       if (!prev) {
         setSeen(ev.chatKey, mem.stamp)
         ev.hint.push(priv
-          ? '[本私聊记忆: 需要相关内容时可调 read_memory 查看对方偏好、称呼与回话约定；'
-            + '仅读本私聊记忆，认人只看 QQ 号]'
-          : '[本群记忆: 需要相关内容时可调 read_memory 查看本群共同经历、相处约定与待办；'
-            + '仅读本群记忆。认人只看 QQ 号（群友常换昵称，同一人换了名字仍是同一人）]')
+          ? '[本私聊记忆: 可调用 read_memory 查看本私聊记忆]'
+          : '[本群记忆: 可调用 read_memory 查看本群记忆]')
         log.debug(`[群记忆] ${key} 本会话首次 → 只给指针（${mem.text.length} 字不再贴正文）`)
       } else if (prev !== mem.stamp) {
         setSeen(ev.chatKey, mem.stamp)
-        ev.hint.push(priv ? '[本私聊记忆已更新，需要时调 read_memory 重读]' : '[本群记忆已更新，需要时调 read_memory 重读]')
+        ev.hint.push(priv ? '[本私聊记忆已更新，可调用 read_memory 重读]' : '[本群记忆已更新，可调用 read_memory 重读]')
         log.debug(`[群记忆] ${key} 内容有更新 → 只给指针`)
       } else {
         log.debug(`[群记忆] ${key} 未变化，本轮不提示`) // 0 字符

@@ -15,8 +15,6 @@
     },
     "outbound": {
         "replyMaxLength": 3000,
-        "longForwardThreshold": 400,
-        "longForwardChunkSize": 800,
         "groupContextCount": 10
     },
     "archive": {

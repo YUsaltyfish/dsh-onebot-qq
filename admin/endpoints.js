@@ -596,15 +596,6 @@ export function createAdminEndpoints({ kernel = {}, configPath = '', dataDir = '
       : onboardingOf(raw, persona, onebotHealth, imagegen))
 
     const modules = collectModules(kernel, raw)
-    const longForward = (() => {
-      const max = Number(getPath(raw, 'outbound.replyMaxLength')) || 3000
-      const threshold = Number(getPath(raw, 'outbound.longForwardThreshold'))
-      return {
-        enabled: true,
-        threshold: threshold > 0 ? threshold : max,
-        chunkSize: Number(getPath(raw, 'outbound.longForwardChunkSize')) || 800,
-      }
-    })()
     const agentPreset = toStr(getPath(raw, 'dsh.agentPreset'))
     // QQ 工作区 / preset 自举状态（插件启动时已自动创建/声明；这里只回显）
     const qqWorkspace = safe(() => kernel?.qqWorkspace ?? null, null)
@@ -656,7 +647,6 @@ export function createAdminEndpoints({ kernel = {}, configPath = '', dataDir = '
       modules,
       preset: { private: agentPreset, group: agentPreset, builtin: presetStatus },
       workspace: qqWorkspace,
-      longForward,
     }
   }
 

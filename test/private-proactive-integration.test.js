@@ -314,7 +314,7 @@ test('单条群消息触发主动候选，历史为空时仍能看到消息，�
     h.fake.pushEvent({ ...h.fake.groupMessage({ text: '嗯', userId: MEMBER_QQ, nickname: '群友' }), group_id: 20001 })
     await waitFor(() => h.ctx._prompts.length)
     const text = h.ctx._prompts[0].content[0].text
-    assert.match(text, /根据群聊上下文自行判断是否接话/)
+    assert.match(text, /群里正在聊天/)
     assert.match(text, /没合适的话可以不发/)
     assert.match(text, /群友.*嗯/)
     assert.equal(h.fake.sent.length, 0)
@@ -400,29 +400,26 @@ test('已开始的主动回合跨入免打扰时，最终守卫阻止后续发�
   assert.equal(h.fake.sent.length, 1)
 })
 
-test('最终beforeSend在异步装饰后和forward失败各分段前复查，媒体不套文本decorate', async () => {
+test('最终 beforeSend 在异步装饰后复查，媒体不套文本 decorate', async () => {
   let quiet = false
   let sends = 0
   let decorates = 0
   const deliver = createDeliver({
     log: { info() {}, warn() {}, error() {} },
     onebot: {
-      async sendMessage() { sends++; quiet = true; return 1 },
+      async sendMessage() { sends++; return 1 },
       async sendMedia() { sends++; return 2 },
-      async sendForward() { throw new Error('forward failed') },
     },
-    replyMaxLength: 10,
+    replyMaxLength: 3000,
     beforeSend: () => { if (quiet) throw new Error('quiet guard') },
   })
-  deliver.onDecorate(async () => { decorates++ })
-  await assert.rejects(deliver('group:20001', '足够长的内容用于验证转发失败后分段不会越过时段继续发送'), /quiet guard/)
-  assert.equal(sends, 1)
-  await assert.rejects(deliver.media('group:20001', '[CQ:image,file=fake.png]'), /quiet guard/)
-  assert.equal(decorates, 1)
-  quiet = false
-  deliver.onDecorate(async () => { await settle(); quiet = true })
+  deliver.onDecorate(async () => { decorates++; await settle(); quiet = true })
   await assert.rejects(deliver('group:20001', '普通短句'), /quiet guard/)
-  assert.equal(sends, 1)
+  assert.equal(sends, 0)
+  assert.equal(decorates, 1)
+  await assert.rejects(deliver.media('group:20001', '[CQ:image,file=fake.png]'), /quiet guard/)
+  assert.equal(sends, 0)
+  assert.equal(decorates, 1)
 })
 
 test('统一计时重启恢复群/私聊，不从session映射或群历史重排既有机会', async (t) => {

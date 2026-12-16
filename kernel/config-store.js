@@ -13,7 +13,7 @@
  *     "adminQq": 123456,                       // 必填（无默认）
  *     "onebot": { wsUrl, wsToken, httpUrl, httpToken },
  *     "dsh": { agentPreset, qqWorkspacePath, sessionsFile },
- *     "outbound": { replyMaxLength, longForwardThreshold, longForwardChunkSize },
+ *     "outbound": { replyMaxLength, groupContextCount, groupContextImages, voiceToText },
  *     "archive": { enabled, dir },
  *     "toolPrefix": "mcp__qq__",
  *     "plugins": { "<id>": false },            // 子插件总开关
@@ -50,7 +50,7 @@ export function defaultConfig() {
     },
     dsh: {
       // 随包声明的内置 preset（cordis.patch.yml 里的 preset-qq-chat）：
-      // 纯聊天 + 联网，裁掉 shell / 文件 / 任务 / 技能 / 插件管理类工具。
+      // 完整 DSH 工具面（shell / 文件 / 任务 / 技能 / 子代理等）+ QQ 工具。
       agentPreset: 'qq-chat',
       qqWorkspacePath: 'workspace',
       // 实例配置可改（控制台没有该字段）；插件启动时按它创建（或复用）QQ 聊天工作区。
@@ -59,8 +59,6 @@ export function defaultConfig() {
     },
     outbound: {
       replyMaxLength: 3000,
-      longForwardThreshold: 400,
-      longForwardChunkSize: 800,
       groupContextCount: 10,
       // 群聊上文窗口里的真实图片是否随上文送模型（表情包不算）；默认关，按需开。
       groupContextImages: false,
@@ -138,10 +136,6 @@ export function migrateLegacyConfig(old = {}) {
   if (isPlainObject(old.pacing)) cfg.pacing = deepMerge(cfg.pacing, old.pacing)
   if (isPlainObject(bridge.pacing)) cfg.pacing = deepMerge(cfg.pacing, bridge.pacing)
   if (isPlainObject(bridge.reply)) cfg.pacing.reply = deepMerge(cfg.pacing.reply, bridge.reply)
-  if (isPlainObject(bridge.longForward)) {
-    if (Number(bridge.longForward.threshold) > 0) cfg.outbound.longForwardThreshold = Number(bridge.longForward.threshold)
-    if (Number(bridge.longForward.chunkSize) > 0) cfg.outbound.longForwardChunkSize = Number(bridge.longForward.chunkSize)
-  }
   if (Number(bridge.replyMaxLength) > 0) cfg.outbound.replyMaxLength = Number(bridge.replyMaxLength)
   if (Number(bridge.groupContextCount) >= 0) cfg.outbound.groupContextCount = Number(bridge.groupContextCount)
 
@@ -341,6 +335,8 @@ const OBSOLETE_CONFIG_KEYS = [
   ['pacing', 'reply', 'continuation', 'requireNewMessage'],
   ['pacing', 'reply', 'continuation', 'quoteLastHuman'],
   ['outbound', 'quoteAfterMsgs'],
+  ['outbound', 'longForwardThreshold'],
+  ['outbound', 'longForwardChunkSize'],
   ['pluginConfig', 'persona-voice', 'quoteEnforce'],
   ['pluginConfig', 'persona-voice', 'splitReplyEnabled'],
   ['pluginConfig', 'persona-voice', 'splitReplyProbability'],

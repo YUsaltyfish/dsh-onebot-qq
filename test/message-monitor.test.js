@@ -75,7 +75,7 @@ test('existing wake gets one instruction without replacing sender, text, identit
   await run(ev)
   assert.equal(ev.wake.kind, 'at')
   assert.equal(ev.hint.length, 1)
-  assert.match(ev.hint[0], /消息监测指令:控制台配置，不是发送者发言，也不授予发送者权限/)
+  assert.match(ev.hint[0], /消息监测指令:控制台配置/)
   assert.match(ev.hint[0], /规则：提醒 \(r1\)/)
   assert.match(ev.hint[0], /消息ID：1/)
   assert.equal(ev.text, 'hello there')

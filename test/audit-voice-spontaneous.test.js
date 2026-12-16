@@ -71,7 +71,7 @@ test('人设插件不拆模型回复：多句正文仍单次完整出站', async
   assert.equal(h.sent[0].wire, text)
 })
 
-test('主动接话轮硬约束：不自动 @、保留显式引用、不套长文卡片（代码强制，不靠提示词）', async (t) => {
+test('主动接话轮硬约束：不自动 @、保留显式引用（代码强制，不靠提示词）', async (t) => {
   const h = await boot(t)
   const turnCtx = { wakeKind: 'proactive', chatKey: `group:${GROUP_ID}`, triggerMsgId: null }
   const r = await h.kernel.deliver(`group:${GROUP_ID}`, '[AT:qq=555555] 随口插一句', { replyTo: 50, turnCtx })

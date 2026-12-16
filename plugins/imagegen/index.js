@@ -709,7 +709,7 @@ export default {
     bot.registerTool('list_images', {
       description:
         '列出本机白名单目录里的图片文件（角色参考图、QQ 工作区、QQ 发来的文件、头像缓存）。'
-        + 'QQ 线**没有文件工具**，看不到本机目录 —— 想知道有哪些图可用、或用户提到某张图但你不知道文件名时，先调这个工具查。'
+        + '想知道有哪些图可用、或用户提到某张图但你不知道文件名时，可以先调这个工具查；也可以直接用原生 filesystem 工具查看本机目录。'
         + '返回的 `path` 可以直接当 generate_image 的 image 参数（也支持只传文件名）。',
       parameters: {
         where: {
@@ -776,7 +776,7 @@ export default {
         prompt: { type: 'string', required: true, description: '画面描述。用户已给出明确提示词时保留原文；自行拟写时忠实表达需求。' },
         image: {
           description: '图生图参考图：本地图片绝对路径，或文件名（如 `大肥鱼_三视图.jpg`）；只接受角色参考图、头像、QQ 工作区、入站文件或 imagegen 临时目录中的图片。'
-            + '不知道有哪些图可用时先调 `list_images` 查（QQ 线没有文件工具，看不到目录）。'
+            + '不知道有哪些图可用时先调 `list_images` 查；也可以直接用原生 filesystem 工具查看本机目录。'
             + '多张传字符串数组（按顺序 = 图1、图2）；不传就是文生图',
           oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
         },

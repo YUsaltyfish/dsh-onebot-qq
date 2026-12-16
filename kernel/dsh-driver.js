@@ -10,8 +10,8 @@
  *   ② 模型模态检查：当前模型 inputModalities 不含 image 时抛 MODEL_DOES_NOT_SUPPORT_IMAGES。
  *      绕过它 = 图片被塞给不支持的模型，整轮 400，用户看到"机器人哑了"。
  *   ③ 冷会话恢复 + preset 恢复：`resolveAgent()` 会 resume 冷/归档会话，并保证配置的 agentPreset
- *      仍然生效（工具裁剪 + 压缩阈值）。绕过它 = 恢复出来的会话可能带着默认 preset，
- *      QQ 线瞬间长回 bash/文件工具，等于把工具作用域门整个作废。
+ *      仍然生效（工具面 + 压缩阈值）。绕过它 = 恢复出来的会话可能带着默认 preset，
+ *      工具面和压缩配置都会和预期不一致。
  *   ④ GUI 侧栏工作区挂载：`create()` 给 workspaceId 时会 `workspace.attachSession()`。
  *      绕过它 = 在 GUI 侧栏里看不到 QQ 线的会话，排障只能翻文件。
  * 一句话：followup() 只是「往 agent 收件箱塞一条消息」这个最底层动作，它上面的准入、
@@ -348,8 +348,8 @@ export function createDshDriver(opts) {
    *
    * 用途：群记忆积累这类"要模型但不要 QQ 线"的任务。
    *   · 不进 sessions.json（不占用 QQ 线映射）；cwd = 数据目录，不挂 QQ 工作区；
-   *   · 用当前 QQ preset（工具面已裁剪），并且内核会在工具入口拒绝「后台任务会话」调用工具
-   *     （`kernel.maintSessionIds`）—— 双保险，绝不会把积累结果发到群里；
+   *   · 用当前 QQ preset（完整工具面），并且内核会在工具入口拒绝「后台任务会话」调用其它工具
+   *     （`kernel.maintSessionIds`，仅放行 memory_append）—— 双保险，绝不会把积累结果发到群里；
    *   · 超时/卸载会请求取消；只有确认结束或准入失败才撤销隔离并归档。
    * @param {{name?:string, prompt:string, timeoutMs?:number, modelSelection?:{provider:string,model:string}}} opts
    * @returns {Promise<{ok:boolean, sessionId:string, text:string, reason:string}>}

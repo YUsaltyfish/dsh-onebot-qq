@@ -65,7 +65,7 @@ export class OneBotAdapter {
     this.httpUrl = String(httpUrl || '').replace(/\/+$/, '')
     this.httpToken = httpToken
     this.selfId = selfId != null ? Number(selfId) : null
-    this.selfNickname = null // get_login_info 拿到；留档与合并转发卡片的节点名要用
+    this.selfNickname = null // get_login_info 拿到；留档与转发卡片的节点名要用
     this.log = log
     // 头像缓存目录默认由宿主按实例数据目录注入；单独实例化时退回 DSH 数据根下的 qq_avatars。
     this.defaultAvatarDir = defaultAvatarDir || path.join(resolveDataDir(''), DEFAULT_AVATAR_SUBDIR)
@@ -348,7 +348,7 @@ export class OneBotAdapter {
     throw new Error(msg)
   }
 
-  /** 发合并转发卡片（nodes = OneBot node 数组）。**非幂等**：长文场景调用方传 retries:0。 */
+  /** 发合并转发卡片（nodes = OneBot node 数组，保留给需要转发的调用方）。**非幂等**：调用方传 retries:0。 */
   async sendForward(chatKey, nodes, opts = {}) {
     const { type, id } = chatTarget(chatKey)
     const action = type === 'group' ? 'send_group_forward_msg' : 'send_private_forward_msg'
